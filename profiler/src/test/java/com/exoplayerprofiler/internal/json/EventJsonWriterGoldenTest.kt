@@ -127,4 +127,164 @@ class EventJsonWriterGoldenTest {
     assertEquals("CONTENT", parsed.getString("kind"))
     assertEquals(1234567L, parsed.getJSONObject("details").getLong("presentationTimeUs"))
   }
+
+  @Test
+  fun `eventToJson writes T1 load, chunk, manifest error, and track switch fields`() {
+    val started = LoadStartedV3(
+      tMs = 100L,
+      wallMs = 1000L,
+      thread = "ExoPlayer:Playback",
+      contentKind = ContentKind.CONTENT,
+      uriRedacted = "https://cdn.example.com/seg.m4s",
+      uriHash = "abcdef123456",
+      dataType = ChunkRecord.DATA_TYPE_MEDIA,
+      retryCount = 2,
+      httpMethod = "GET",
+      byteStart = 1024L,
+      byteLength = 4096L,
+    )
+    val startedDetails = JSONObject(EventJsonWriter.eventToJson(started)).getJSONObject("details")
+    assertEquals(2, startedDetails.getInt("retryCount"))
+    assertEquals("GET", startedDetails.getString("httpMethod"))
+    assertEquals(1024L, startedDetails.getLong("byteStart"))
+    assertEquals(4096L, startedDetails.getLong("byteLength"))
+    assertEquals(false, startedDetails.getBoolean("redirected"))
+    assertEquals(false, startedDetails.getBoolean("wasCanceled"))
+
+    val completed = LoadCompletedV3(
+      tMs = 150L,
+      wallMs = 1050L,
+      thread = "ExoPlayer:Playback",
+      contentKind = ContentKind.CONTENT,
+      uriRedacted = "https://edge.example.com/seg.m4s",
+      uriHash = "fedcba654321",
+      bytes = "4096",
+      dataType = ChunkRecord.DATA_TYPE_MEDIA,
+      httpMethod = "GET",
+      byteStart = 1024L,
+      byteLength = 4096L,
+      redirected = true,
+      requestedUriRedacted = "https://cdn.example.com/seg.m4s",
+      requestedUriHash = "abcdef123456",
+    )
+    val completedDetails = JSONObject(EventJsonWriter.eventToJson(completed)).getJSONObject("details")
+    assertEquals(true, completedDetails.getBoolean("redirected"))
+    assertEquals("https://cdn.example.com/seg.m4s", completedDetails.getString("requestedUriRedacted"))
+    assertEquals("abcdef123456", completedDetails.getString("requestedUriHash"))
+    assertEquals("GET", completedDetails.getString("httpMethod"))
+
+    val chunk = ChunkLoadedV3(
+      tMs = 200L,
+      wallMs = 1100L,
+      thread = "ExoPlayer:Playback",
+      contentKind = ContentKind.AD,
+      chunkId = 3,
+      dataType = ChunkRecord.DATA_TYPE_AD,
+      trackType = ChunkRecord.TRACK_TYPE_UNKNOWN,
+      trackFormatId = null,
+      uriRedacted = "https://ads.example.com/vast.xml",
+      uriHash = "112233445566",
+      byteStart = 0L,
+      byteLength = 512L,
+      mediaStartMs = -1L,
+      mediaEndMs = -1L,
+      durationMs = -1L,
+      requestStartMs = 180L,
+      loadDurationMs = 0L,
+      bytesLoaded = 0L,
+      throughputKbps = 0L,
+      httpStatus = 502,
+      cacheHint = null,
+      outcome = ChunkRecord.OUTCOME_ERROR,
+      errorMessage = "Response code: 502",
+      gapBeforeMs = null,
+      httpMethod = "GET",
+      retryCount = 1,
+      redirected = true,
+      finalUriRedacted = "https://ads2.example.com/vast.xml",
+      finalUriHash = "665544332211",
+      errorClass = "InvalidResponseCodeException",
+      httpErrorType = "OPEN",
+      wasCanceled = false,
+    )
+    val chunkDetails = JSONObject(EventJsonWriter.eventToJson(chunk)).getJSONObject("details")
+    assertEquals("AD", chunkDetails.getString("dataType"))
+    assertEquals(0L, chunkDetails.getLong("byteStart"))
+    assertEquals(512L, chunkDetails.getLong("byteLength"))
+    assertEquals(502, chunkDetails.getInt("httpStatus"))
+    assertEquals("GET", chunkDetails.getString("httpMethod"))
+    assertEquals(1, chunkDetails.getInt("retryCount"))
+    assertEquals(true, chunkDetails.getBoolean("redirected"))
+    assertEquals("https://ads2.example.com/vast.xml", chunkDetails.getString("finalUriRedacted"))
+    assertEquals("InvalidResponseCodeException", chunkDetails.getString("errorClass"))
+    assertEquals("OPEN", chunkDetails.getString("httpErrorType"))
+    assertEquals(false, chunkDetails.getBoolean("wasCanceled"))
+
+    val manifestErr = ManifestErrorV3(
+      tMs = 250L,
+      wallMs = 1150L,
+      thread = "ExoPlayer:Playback",
+      dataType = ChunkRecord.DATA_TYPE_MANIFEST,
+      uriRedacted = "https://cdn2.example.com/live.mpd",
+      uriHash = "999999999999",
+      httpStatus = 503,
+      errorClass = "InvalidResponseCodeException",
+      errorMessage = "Response code: 503",
+      httpErrorType = "OPEN",
+      wasCanceled = false,
+      redirected = true,
+      requestedUriRedacted = "https://cdn1.example.com/live.mpd",
+      requestedUriHash = "888888888888",
+    )
+    val errDetails = JSONObject(EventJsonWriter.eventToJson(manifestErr)).getJSONObject("details")
+    assertEquals("OPEN", errDetails.getString("httpErrorType"))
+    assertEquals(false, errDetails.getBoolean("wasCanceled"))
+    assertEquals(true, errDetails.getBoolean("redirected"))
+
+    val trackSwitch = TrackSwitchV3(
+      tMs = 300L,
+      wallMs = 1200L,
+      thread = "ExoPlayer:Playback",
+      trackType = 2,
+      fromFormatId = "v1",
+      toFormatId = "v2",
+      reason = 3,
+      bufferMs = 12500L,
+      selectionReasonName = "ADAPTIVE",
+    )
+    val switchDetails = JSONObject(EventJsonWriter.eventToJson(trackSwitch)).getJSONObject("details")
+    assertEquals(3, switchDetails.getInt("reason"))
+    assertEquals(12500L, switchDetails.getLong("bufferMs"))
+    assertEquals("ADAPTIVE", switchDetails.getString("selectionReasonName"))
+  }
+
+  @Test
+  fun `eventToJson writes AdTagRequestedV3 according to shared contract`() {
+    val adTag = AdTagRequestedV3(
+      tMs = 400L,
+      wallMs = 1300L,
+      thread = "main",
+      contentKind = ContentKind.CONTENT,
+      tagKind = AdTagRequestedV3.KIND_VAST_OR_VMAP,
+      source = AdTagRequestedV3.SOURCE_MEDIA_ITEM,
+      uriRedacted = "https://pubads.g.doubleclick.net/gampad/ads",
+      uriHash = "0123456789ab",
+      uriRaw = "https://pubads.g.doubleclick.net/gampad/ads?cust_params=SECRET",
+      adsId = "ads-123",
+    )
+
+    val redactedObj = JSONObject(EventJsonWriter.eventToJson(adTag, includeRaw = false))
+    assertEquals("ADS", redactedObj.getString("category"))
+    assertEquals("TagRequested", redactedObj.getString("event"))
+    val redactedDetails = redactedObj.getJSONObject("details")
+    assertEquals("vast_or_vmap", redactedDetails.getString("kind"))
+    assertEquals("media_item", redactedDetails.getString("source"))
+    assertEquals("https://pubads.g.doubleclick.net/gampad/ads", redactedDetails.getString("uriRedacted"))
+    assertEquals("0123456789ab", redactedDetails.getString("uriHash"))
+    assertEquals("ads-123", redactedDetails.getString("adsId"))
+    assertEquals(false, redactedDetails.has("uriRaw"))
+
+    val rawDetails = JSONObject(EventJsonWriter.eventToJson(adTag, includeRaw = true)).getJSONObject("details")
+    assertEquals("https://pubads.g.doubleclick.net/gampad/ads?cust_params=SECRET", rawDetails.getString("uriRaw"))
+  }
 }

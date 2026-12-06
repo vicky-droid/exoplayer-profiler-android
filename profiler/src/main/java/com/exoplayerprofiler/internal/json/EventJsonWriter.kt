@@ -2,6 +2,7 @@ package com.exoplayerprofiler.internal.json
 
 import androidx.media3.common.util.UnstableApi
 import com.exoplayerprofiler.internal.model.AdSnapshotV3
+import com.exoplayerprofiler.internal.model.AdTagRequestedV3
 import com.exoplayerprofiler.internal.model.Aggregates
 import com.exoplayerprofiler.internal.model.AudioDecoderInitializedV3
 import com.exoplayerprofiler.internal.model.AudioInputFormatV3
@@ -19,6 +20,9 @@ import com.exoplayerprofiler.internal.model.IsPlayingChangedV3
 import com.exoplayerprofiler.internal.model.LoadCompletedV3
 import com.exoplayerprofiler.internal.model.LoadStartedV3
 import com.exoplayerprofiler.internal.model.LoadingChangedV3
+import com.exoplayerprofiler.internal.model.ManifestErrorV3
+import com.exoplayerprofiler.internal.model.ManifestRefreshV3
+import com.exoplayerprofiler.internal.model.PeriodTransitionV3
 import com.exoplayerprofiler.internal.model.PlaybackClickV3
 import com.exoplayerprofiler.internal.model.PlaybackStateChangedV3
 import com.exoplayerprofiler.internal.model.PlayWhenReadyChangedV3
@@ -39,6 +43,7 @@ import com.exoplayerprofiler.internal.model.TracksChangedV3
 import com.exoplayerprofiler.internal.model.VideoDecoderInitializedV3
 import com.exoplayerprofiler.internal.model.VideoInputFormatV3
 import com.exoplayerprofiler.internal.model.VstTotalV3
+import com.exoplayerprofiler.internal.redact.Redactor
 
 /**
  * Deterministic JSON writer for schema v3 profiler events.
@@ -195,7 +200,18 @@ internal object EventJsonWriter {
                 sb.append("{")
                 sb.append("\"uriRedacted\":").append(esc(event.uriRedacted)).append(",")
                 sb.append("\"uriHash\":").append(esc(event.uriHash)).append(",")
-                sb.append("\"dataType\":").append(esc(event.dataType))
+                sb.append("\"dataType\":").append(esc(event.dataType)).append(",")
+                sb.append("\"retryCount\":").append(event.retryCount).append(",")
+                sb.append("\"httpMethod\":").append(esc(event.httpMethod)).append(",")
+                sb.append("\"byteStart\":").append(event.byteStart).append(",")
+                sb.append("\"byteLength\":").append(event.byteLength).append(",")
+                sb.append("\"redirected\":").append(event.redirected).append(",")
+                sb.append("\"requestedUriRedacted\":").append(esc(event.requestedUriRedacted)).append(",")
+                sb.append("\"requestedUriHash\":").append(esc(event.requestedUriHash)).append(",")
+                sb.append("\"wasCanceled\":").append(event.wasCanceled).append(",")
+                sb.append("\"httpStatus\":").append(event.httpStatus).append(",")
+                sb.append("\"errorClass\":").append(esc(event.errorClass)).append(",")
+                sb.append("\"httpErrorType\":").append(esc(event.httpErrorType))
                 sb.append("}")
             }
             is LoadCompletedV3 -> {
@@ -203,7 +219,13 @@ internal object EventJsonWriter {
                 sb.append("\"uriRedacted\":").append(esc(event.uriRedacted)).append(",")
                 sb.append("\"uriHash\":").append(esc(event.uriHash)).append(",")
                 sb.append("\"bytes\":").append(esc(event.bytes)).append(",")
-                sb.append("\"dataType\":").append(esc(event.dataType))
+                sb.append("\"dataType\":").append(esc(event.dataType)).append(",")
+                sb.append("\"httpMethod\":").append(esc(event.httpMethod)).append(",")
+                sb.append("\"byteStart\":").append(event.byteStart).append(",")
+                sb.append("\"byteLength\":").append(event.byteLength).append(",")
+                sb.append("\"redirected\":").append(event.redirected).append(",")
+                sb.append("\"requestedUriRedacted\":").append(esc(event.requestedUriRedacted)).append(",")
+                sb.append("\"requestedUriHash\":").append(esc(event.requestedUriHash))
                 sb.append("}")
             }
             is TracksChangedV3 -> {
@@ -349,7 +371,8 @@ internal object EventJsonWriter {
                 sb.append("\"fromFormatId\":").append(esc(event.fromFormatId)).append(",")
                 sb.append("\"toFormatId\":").append(esc(event.toFormatId)).append(",")
                 sb.append("\"reason\":").append(event.reason).append(",")
-                sb.append("\"bufferMs\":").append(event.bufferMs)
+                sb.append("\"bufferMs\":").append(event.bufferMs).append(",")
+                sb.append("\"selectionReasonName\":").append(esc(event.selectionReasonName))
                 sb.append("}")
             }
             is PlayerErrorV3 -> {
@@ -422,7 +445,15 @@ internal object EventJsonWriter {
                 sb.append("\"cacheHint\":").append(esc(event.cacheHint)).append(",")
                 sb.append("\"outcome\":").append(esc(event.outcome)).append(",")
                 sb.append("\"errorMessage\":").append(esc(event.errorMessage)).append(",")
-                sb.append("\"gapBeforeMs\":").append(event.gapBeforeMs)
+                sb.append("\"gapBeforeMs\":").append(event.gapBeforeMs).append(",")
+                sb.append("\"httpMethod\":").append(esc(event.httpMethod)).append(",")
+                sb.append("\"retryCount\":").append(event.retryCount).append(",")
+                sb.append("\"redirected\":").append(event.redirected).append(",")
+                sb.append("\"finalUriRedacted\":").append(esc(event.finalUriRedacted)).append(",")
+                sb.append("\"finalUriHash\":").append(esc(event.finalUriHash)).append(",")
+                sb.append("\"errorClass\":").append(esc(event.errorClass)).append(",")
+                sb.append("\"httpErrorType\":").append(esc(event.httpErrorType)).append(",")
+                sb.append("\"wasCanceled\":").append(event.wasCanceled)
                 if (includeRaw && event.uriRaw != null) {
                     sb.append(",\"uriRaw\":").append(esc(event.uriRaw))
                 }
@@ -455,6 +486,60 @@ internal object EventJsonWriter {
                     sb.append(esc(state))
                 }
                 sb.append("]}")
+            }
+            is AdTagRequestedV3 -> {
+                sb.append("{")
+                sb.append("\"kind\":").append(esc(event.tagKind)).append(",")
+                sb.append("\"source\":").append(esc(event.source)).append(",")
+                sb.append("\"uriRedacted\":").append(esc(event.uriRedacted)).append(",")
+                sb.append("\"uriHash\":").append(esc(event.uriHash)).append(",")
+                sb.append("\"adsId\":").append(esc(event.adsId))
+                if (includeRaw && event.uriRaw != null) {
+                    val safeRaw = if (event.tagKind == AdTagRequestedV3.KIND_DAI_SSAI ||
+                        event.uriRaw.startsWith("ssai://", ignoreCase = true)
+                    ) {
+                        Redactor.sanitizeSsaiUri(event.uriRaw)
+                    } else {
+                        event.uriRaw
+                    }
+                    sb.append(",\"uriRaw\":").append(esc(safeRaw))
+                }
+                sb.append("}")
+            }
+            is ManifestRefreshV3 -> {
+                sb.append("{")
+                sb.append("\"periodCount\":").append(event.periodCount).append(",")
+                sb.append("\"liveWindowStartMs\":").append(event.liveWindowStartMs ?: "null").append(",")
+                sb.append("\"liveWindowEndMs\":").append(event.liveWindowEndMs ?: "null").append(",")
+                sb.append("\"minimumUpdatePeriodMs\":").append(event.minimumUpdatePeriodMs ?: "null").append(",")
+                sb.append("\"timeShiftBufferDepthMs\":").append(event.timeShiftBufferDepthMs ?: "null").append(",")
+                sb.append("\"isLive\":").append(event.isLive).append(",")
+                sb.append("\"manifestType\":").append(esc(event.manifestType))
+                sb.append("}")
+            }
+            is PeriodTransitionV3 -> {
+                sb.append("{")
+                sb.append("\"periodId\":").append(esc(event.periodId)).append(",")
+                sb.append("\"periodIndex\":").append(event.periodIndex).append(",")
+                sb.append("\"periodStartMs\":").append(event.periodStartMs).append(",")
+                sb.append("\"previousPeriodEndMs\":").append(event.previousPeriodEndMs ?: "null").append(",")
+                sb.append("\"discontinuityReason\":").append(event.discontinuityReason)
+                sb.append("}")
+            }
+            is ManifestErrorV3 -> {
+                sb.append("{")
+                sb.append("\"dataType\":").append(esc(event.dataType)).append(",")
+                sb.append("\"uriRedacted\":").append(esc(event.uriRedacted)).append(",")
+                sb.append("\"uriHash\":").append(esc(event.uriHash)).append(",")
+                sb.append("\"httpStatus\":").append(event.httpStatus).append(",")
+                sb.append("\"errorClass\":").append(esc(event.errorClass)).append(",")
+                sb.append("\"errorMessage\":").append(esc(event.errorMessage)).append(",")
+                sb.append("\"httpErrorType\":").append(esc(event.httpErrorType)).append(",")
+                sb.append("\"wasCanceled\":").append(event.wasCanceled).append(",")
+                sb.append("\"redirected\":").append(event.redirected).append(",")
+                sb.append("\"requestedUriRedacted\":").append(esc(event.requestedUriRedacted)).append(",")
+                sb.append("\"requestedUriHash\":").append(esc(event.requestedUriHash))
+                sb.append("}")
             }
         }
     }

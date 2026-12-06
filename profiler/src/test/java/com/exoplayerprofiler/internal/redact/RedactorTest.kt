@@ -81,4 +81,26 @@ class RedactorTest {
         val out = Redactor.redactCustomEventValue("text", mapOf("body" to long)) as org.json.JSONObject
         assertTrue(out.getString("body").length <= 2_049)
     }
+
+    @Test
+    fun `sanitizeSsaiUri keeps only allow-listed keys and strips secrets`() {
+        val ssai = "ssai://dai.google.com/ondemand/hls/master.m3u8" +
+            "?assetKey=ak123&contentSourceId=cs1&videoId=v1&format=hls&networkCode=999" +
+            "&apiKey=SECRET_API&authToken=SECRET_AUTH&manifestSuffix=SECRET_SFX" +
+            "&adTagParameters=SECRET_TAG&streamActivityMonitorId=SECRET_MON&other=DROP#frag"
+
+        val out = Redactor.sanitizeSsaiUri(ssai)
+        assertEquals(
+            "ssai://dai.google.com/ondemand/hls/master.m3u8" +
+                "?assetKey=ak123&contentSourceId=cs1&videoId=v1&format=hls&networkCode=999",
+            out
+        )
+        assertFalse(out.contains("SECRET_API"))
+        assertFalse(out.contains("SECRET_AUTH"))
+        assertFalse(out.contains("SECRET_SFX"))
+        assertFalse(out.contains("SECRET_TAG"))
+        assertFalse(out.contains("SECRET_MON"))
+        assertFalse(out.contains("other"))
+        assertFalse(out.contains("frag"))
+    }
 }

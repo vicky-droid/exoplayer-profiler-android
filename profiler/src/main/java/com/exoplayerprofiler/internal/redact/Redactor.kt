@@ -67,6 +67,35 @@ internal object Redactor {
   }
 
   // ---------------------------------------------------------------------------
+  // T3: SSAI ad tag sanitization — Keep only safe allow-listed query params
+  // ---------------------------------------------------------------------------
+  private val SSAI_ALLOWED_QUERY_KEYS =
+    setOf("assetKey", "contentSourceId", "videoId", "format", "networkCode")
+
+  /**
+   * Strips all query parameters from an `ssai://` URI except [SSAI_ALLOWED_QUERY_KEYS]
+   * (`assetKey`, `contentSourceId`, `videoId`, `format`, `networkCode`), removing secrets such as
+   * `apiKey`, `authToken`, `manifestSuffix`, `adTagParameters`, and `streamActivityMonitorId` in
+   * every mode including raw capture.
+   */
+  fun sanitizeSsaiUri(uri: String?): String {
+    if (uri.isNullOrBlank()) return ""
+    val noFragment = uri.indexOf('#').let { idx -> if (idx >= 0) uri.substring(0, idx) else uri }
+    val qIdx = noFragment.indexOf('?')
+    val base = removeUserInfo(if (qIdx >= 0) noFragment.substring(0, qIdx) else noFragment)
+    val cleanBase = redactTokens(base)
+    if (qIdx < 0 || qIdx == noFragment.length - 1) return cleanBase
+    val query = noFragment.substring(qIdx + 1)
+    val kept = query.split("&").mapNotNull { part ->
+      if (part.isEmpty()) return@mapNotNull null
+      val eqIdx = part.indexOf('=')
+      val key = if (eqIdx >= 0) part.substring(0, eqIdx) else part
+      if (key in SSAI_ALLOWED_QUERY_KEYS) redactTokens(part) else null
+    }
+    return if (kept.isEmpty()) cleanBase else "$cleanBase?${kept.joinToString("&")}"
+  }
+
+  // ---------------------------------------------------------------------------
   // R3: Path tokens — Replace opaque ID path segments with <id>
   // ---------------------------------------------------------------------------
   fun redactPath(path: String?): String {
