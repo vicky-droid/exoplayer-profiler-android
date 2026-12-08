@@ -159,6 +159,16 @@ internal object LoadEventMapper {
         }
     }
 
+    /**
+     * Reads the ad tag from an AdsMediaSource adsId. The player-composed path (FL IMA) stores
+     * Pair(contentUrl, adTagUri) there instead of MediaItem.AdsConfiguration. The content URL is
+     * never used. Returns null when the value is not that pair or the tag is blank.
+     */
+    fun adTagFromAdsId(adsId: Any?): String? {
+        val pair = adsId as? Pair<*, *> ?: return null
+        return pair.second?.toString()?.takeIf { it.isNotBlank() }
+    }
+
     fun extractAdTagCandidate(
         isEmptyTimeline: Boolean,
         isPlaceholder: Boolean,

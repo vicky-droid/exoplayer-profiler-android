@@ -245,4 +245,16 @@ class LoadEventMapperTest {
         assertEquals("ssai://dai.google.com/linear/hls/master.m3u8?assetKey=ak&format=hls", ssaiEvent.uriRaw)
         assertNull(ssaiEvent.adsId)
     }
+
+    @Test
+    fun `adTagFromAdsId reads the tag from the content and tag pair and ignores other values`() {
+        assertEquals(
+            "https://pubads.g.doubleclick.net/gampad/ads?iu=x&sz=640x480",
+            LoadEventMapper.adTagFromAdsId(Pair("https://storage.example.com/content.mpd", "https://pubads.g.doubleclick.net/gampad/ads?iu=x&sz=640x480")),
+        )
+        assertNull(LoadEventMapper.adTagFromAdsId(Pair("https://storage.example.com/content.mpd", "")))
+        assertNull(LoadEventMapper.adTagFromAdsId(Pair("https://storage.example.com/content.mpd", null)))
+        assertNull(LoadEventMapper.adTagFromAdsId("ad-id-string"))
+        assertNull(LoadEventMapper.adTagFromAdsId(null))
+    }
 }

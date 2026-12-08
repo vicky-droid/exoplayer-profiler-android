@@ -168,6 +168,10 @@ internal class PlaybackProfilerEngine {
     val adWindow = Timeline.Window()
     timeline.getWindow(windowIndex, adWindow)
     val adsConfig = adWindow.mediaItem.localConfiguration?.adsConfiguration
+    if (adsConfig == null) {
+      emitAdTagFromAdPeriod(timeline, adWindow, now)
+      return
+    }
     val candidate = LoadEventMapper.extractAdTagCandidate(
       isEmptyTimeline = false,
       isPlaceholder = adWindow.isPlaceholder,
@@ -178,6 +182,19 @@ internal class PlaybackProfilerEngine {
       rawUri = candidate.rawUri,
       source = AdTagRequestedV3.SOURCE_MEDIA_ITEM,
       adsId = candidate.adsId,
+      now = now,
+    )
+  }
+
+  private fun emitAdTagFromAdPeriod(timeline: Timeline, window: Timeline.Window, now: Long) {
+    if (window.isPlaceholder || window.firstPeriodIndex < 0) return
+    val period = Timeline.Period()
+    timeline.getPeriod(window.firstPeriodIndex, period)
+    val tag = LoadEventMapper.adTagFromAdsId(period.adPlaybackState.adsId) ?: return
+    emitAdTagRequestedIfNew(
+      rawUri = tag,
+      source = AdTagRequestedV3.SOURCE_AD_PERIOD,
+      adsId = null,
       now = now,
     )
   }

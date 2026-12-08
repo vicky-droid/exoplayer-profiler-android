@@ -500,6 +500,8 @@ internal data class AdTagRequestedV3(
 
         const val SOURCE_MEDIA_ITEM = "media_item"
         const val SOURCE_AD_LOAD_ERROR = "ad_load_error"
+        /** The tag came from the ad playback state (AdsMediaSource adsId), not from the media item. */
+        const val SOURCE_AD_PERIOD = "ad_period"
     }
 }
 
