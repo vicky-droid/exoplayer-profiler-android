@@ -31,13 +31,18 @@ import java.util.UUID
  *                                              stops before the session ends, [SessionJournal] rebuilds
  *                                              the session from it on the next start.)
  *
- * Both session files are redacted. Raw variants only exist for debug builds.
+ * The redacted sink writes the `.json` and `.ndjson` pair and never contains a raw URI. A raw sink
+ * ([redacted] false) writes the same pair with the `.raw` suffix, keeps the unredacted URIs and
+ * marks the session header as not redacted. The raw sink is only created for a debuggable build
+ * that uploads to this machine, so a token never leaves the device.
  */
 @UnstableApi
 internal class FileSink(
     private val filesDir: File,
     private val redacted: Boolean = true,
     private val maxEvents: Int = 10_000,
+    /** False for the raw sink: the redacted sink owns the journal, so a session is recovered once. */
+    private val journalEnabled: Boolean = true,
 ) : EventSink {
 
     /** Receives the same event and session JSON that is written to the files. */
@@ -76,7 +81,7 @@ internal class FileSink(
                 pendingOutOfSession++
                 return
             }
-            val json = EventJsonWriter.eventToJson(event)
+            val json = EventJsonWriter.eventToJson(event, includeRaw = !redacted)
             // Apply token redaction to ensure no raw token leaks into file sinks
             val lineToWrite = if (redacted) Redactor.redactTokens(json) else json
             if (storedEvents < maxEvents) {
@@ -112,7 +117,7 @@ internal class FileSink(
                 cappedEventsCounted = capDropped,
                 outOfSessionEvents = pendingOutOfSession,
             )
-            val hdr = if (redacted && !counted.redacted) counted.copy(redacted = true) else counted
+            val hdr = if (redacted) counted.copy(redacted = true) else counted.copy(redacted = false)
             val suffix = if (redacted) "" else ".raw"
             val json = SessionFiles.write(filesDir, hdr, ordered, aggregates.snapshot(), suffix)
             wroteSession = true
@@ -153,7 +158,7 @@ internal class FileSink(
     }
 
     private fun appendJournal(line: String) {
-        if (journalDisabled) return
+        if (journalDisabled || !journalEnabled) return
         try {
             val writer = journal ?: openJournal().also { journal = it }
             writer.write(line)

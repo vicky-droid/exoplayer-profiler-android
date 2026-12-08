@@ -1187,6 +1187,16 @@ internal class PlaybackProfilerEngine {
   /** True only in debuggable builds that allow raw capture; set when the writer starts. */
   private var rawChunkUris = false
 
+  /**
+   * True when the unredacted URIs may be delivered to the public sinks: a debuggable build, raw
+   * capture asked for, and an upload endpoint on this machine. Anything else stays redacted, so a
+   * token never reaches a remote endpoint.
+   */
+  private fun rawCaptureToLocalUploadEnabled(debuggable: Boolean): Boolean {
+    if (!debuggable || config?.captureRawLocal != true) return false
+    return isLoopbackUploadUrl(config?.uploadUrl)
+  }
+
   private fun ensureWriterThread(): WriterThread? {
     if (writerThread != null) return writerThread
     if (writerInitFailed) return null
@@ -1195,13 +1205,20 @@ internal class PlaybackProfilerEngine {
       val debuggable = ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
       val sinks = CopyOnWriteArrayList<EventSink>()
       val profilerDir = File(ctx.filesDir, "playback_profiler")
-      // File sink is always enabled when the profiler is active
-      fileSink = FileSink(
-        profilerDir,
-        redacted = true,
-        maxEvents = config?.maxEventsPerSession?.coerceAtLeast(100) ?: 10_000,
-      ).also { it.outputListener = sinkAdapter }
-      sinks.add(fileSink!!)
+      val maxEvents = config?.maxEventsPerSession?.coerceAtLeast(100) ?: 10_000
+      // The redacted file is always written: it is the artefact safe to share.
+      val redactedSink = FileSink(profilerDir, redacted = true, maxEvents = maxEvents)
+      sinks.add(redactedSink)
+      fileSink = redactedSink
+      // A raw file carries the unredacted URIs. It exists only for a debuggable build that asked for
+      // raw capture and uploads to this machine, so a token never leaves the device.
+      val rawSink = if (rawCaptureToLocalUploadEnabled(debuggable)) {
+        FileSink(profilerDir, redacted = false, maxEvents = maxEvents, journalEnabled = false).also { sinks.add(it) }
+      } else null
+      // The public sinks receive exactly one session JSON: the raw one when raw capture to a local
+      // endpoint is enabled, otherwise the redacted one.
+      redactedSink.outputListener = if (rawSink == null) sinkAdapter else null
+      rawSink?.outputListener = sinkAdapter
       retentionManager = RetentionManager(
         profilerDir,
         config?.retentionSessions ?: 20,
@@ -1661,3 +1678,17 @@ internal class PlaybackProfilerEngine {
     }
 
   }
+
+/**
+ * True when [url] points at this machine. Only such an endpoint may receive the unredacted URIs:
+ * a loopback address never leaves the device.
+ */
+internal fun isLoopbackUploadUrl(url: String?): Boolean {
+  if (url.isNullOrBlank()) return false
+  return try {
+    val host = java.net.URI(url).host?.trim('[', ']')?.lowercase() ?: return false
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.startsWith("127.")
+  } catch (e: Exception) {
+    false
+  }
+}

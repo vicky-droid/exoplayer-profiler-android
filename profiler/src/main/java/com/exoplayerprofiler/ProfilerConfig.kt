@@ -34,6 +34,10 @@ public data class ProfilerConfig(
     /**
      * Also mirror events to logcat (tag `PlaybackProfiler`) and keep raw, unredacted
      * chunk URIs. Only effective in debuggable builds.
+     *
+     * The unredacted URIs are handed to the public sinks (including [HttpUploadSink]) only when
+     * [uploadUrl] points at this machine, so a token never leaves the device. Without a loopback
+     * upload endpoint the uploaded session stays redacted.
      */
     val captureRawLocal: Boolean = false,
     /**
