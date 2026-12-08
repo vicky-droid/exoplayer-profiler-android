@@ -36,4 +36,12 @@ public data class ProfilerConfig(
      * chunk URIs. Only effective in debuggable builds.
      */
     val captureRawLocal: Boolean = false,
+    /**
+     * HTTP endpoint that receives each completed session as a JSON POST, for example
+     * `https://example.com/api/sessions`. Must start with `http://` or `https://`. When null, nothing
+     * is uploaded. See [HttpUploadSink].
+     */
+    val uploadUrl: String? = null,
+    /** Extra headers for the upload request, for example an authorization token. */
+    val uploadHeaders: Map<String, String> = emptyMap(),
 )

@@ -44,6 +44,24 @@ public object ExoPlayerProfiler {
     /** Sets the configuration. Call once, before [attach]. Safe to call again to change config. */
     public fun install(context: Context, config: ProfilerConfig = ProfilerConfig()): Unit = guarded {
         engine.init(context.applicationContext, config)
+        replaceUploadSink(context.applicationContext, config)
+    }
+
+    // The upload sink created by the last install(); replaced on every install() so repeated
+    // calls never register two uploaders for the same session.
+    private var uploadSink: HttpUploadSink? = null
+
+    private fun replaceUploadSink(context: Context, config: ProfilerConfig) {
+        uploadSink?.let {
+            removeSink(it)
+            it.close()
+        }
+        uploadSink = null
+        config.uploadUrl?.let { url ->
+            val sink = HttpUploadSink(url, context, config.uploadHeaders)
+            addSink(sink)
+            uploadSink = sink
+        }
     }
 
     /** Starts recording the session for [player]. Replaces any player attached earlier. */

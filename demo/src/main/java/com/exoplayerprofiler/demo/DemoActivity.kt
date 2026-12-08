@@ -25,7 +25,7 @@ class DemoActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ExoPlayerProfiler.install(this, ProfilerConfig(enabled = true, captureRawLocal = true))
+        ExoPlayerProfiler.install(this, ProfilerConfig(enabled = true, captureRawLocal = true, uploadUrl = "http://localhost:9091/api/v3/sessions"))
 
         val playerView = PlayerView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)

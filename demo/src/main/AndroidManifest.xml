@@ -5,7 +5,8 @@
 
     <application
         android:label="ExoPlayer Profiler Demo"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".DemoActivity"
             android:exported="true">
