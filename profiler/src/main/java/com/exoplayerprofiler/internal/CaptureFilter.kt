@@ -12,7 +12,7 @@ import com.exoplayerprofiler.CaptureLevel
 internal object CaptureFilter {
 
     /** Categories every level records. */
-    private val ALWAYS = setOf("SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE")
+    private val ALWAYS = setOf("SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE", "ADS")
 
     /**
      * True when an event in [category] is recorded. [afterFirstFrame] is true once the first frame has been

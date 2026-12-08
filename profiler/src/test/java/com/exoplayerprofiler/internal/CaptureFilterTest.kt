@@ -8,7 +8,7 @@ import org.junit.Test
 class CaptureFilterTest {
 
   private val everyCategory = listOf(
-    "SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE", "PLAYBACK", "VIDEO", "AUDIO", "CHUNK",
+    "SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE", "ADS", "PLAYBACK", "VIDEO", "AUDIO", "CHUNK",
     "TRACKS", "BANDWIDTH", "DEVICE", "SEEK", "STARTUP", "BUFFER",
   )
 
@@ -29,7 +29,7 @@ class CaptureFilterTest {
 
   @Test
   fun `startup only keeps session, error, drm and network after the first frame`() {
-    val kept = setOf("SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE")
+    val kept = setOf("SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE", "ADS")
     for (category in everyCategory) {
       assertTrue(category, CaptureFilter.allows(CaptureLevel.STARTUP_ONLY, category, afterFirstFrame = true) == (category in kept))
     }
@@ -37,7 +37,7 @@ class CaptureFilterTest {
 
   @Test
   fun `error level keeps only session, error, drm and network`() {
-    val kept = setOf("SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE")
+    val kept = setOf("SESSION", "ERROR", "DRM", "NETWORK", "MANIFEST", "TIMELINE", "ADS")
     for (category in everyCategory) {
       assertTrue(category, CaptureFilter.allows(CaptureLevel.ERROR, category, afterFirstFrame = false) == (category in kept))
       assertTrue(category, CaptureFilter.allows(CaptureLevel.ERROR, category, afterFirstFrame = true) == (category in kept))
