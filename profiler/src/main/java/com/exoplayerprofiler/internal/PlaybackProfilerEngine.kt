@@ -153,10 +153,7 @@ internal class PlaybackProfilerEngine {
   private var awaitingFrameAfterSeek = false
 
   /** Manifest refresh and period tracking state (L1, L2). */
-  private var lastManifestRefreshPeriodCount = -1
-  private var lastManifestRefreshWindowStartMs: Long? = null
-  private var lastManifestRefreshWindowEndMs: Long? = null
-  private var hasEmittedVodManifestRefresh = false
+  private val manifestRefreshState = ManifestRefreshPolicy.State()
   private var lastPeriodIndex = -1
   private val seenAdTagHashes = mutableSetOf<String>()
 
@@ -230,30 +227,40 @@ internal class PlaybackProfilerEngine {
       val windowIndex = eventTime.currentWindowIndex.coerceIn(0, timeline.windowCount - 1)
       timeline.getWindow(windowIndex, window)
 
-      val isLive = window.isLive() || window.isDynamic
-      val periodCount = timeline.periodCount
-      val liveWindowStartMs = if (window.windowStartTimeMs != androidx.media3.common.C.TIME_UNSET) window.windowStartTimeMs else null
-      val liveWindowEndMs = if (window.durationMs != androidx.media3.common.C.TIME_UNSET && liveWindowStartMs != null) {
-        liveWindowStartMs + window.durationMs
-      } else null
-
-      // Guard against non-live timelines emitting more than once per session
-      if (!isLive) {
-        if (hasEmittedVodManifestRefresh) return
-        hasEmittedVodManifestRefresh = true
-      } else {
-        // Rate-limit duplicates on live timelines (same window and period count)
-        if (periodCount == lastManifestRefreshPeriodCount &&
-            liveWindowStartMs == lastManifestRefreshWindowStartMs &&
-            liveWindowEndMs == lastManifestRefreshWindowEndMs) {
-          return
+      // Liveness comes from a CONTENT window. During an IMA session the current window can
+      // be the ad placeholder, whose timeline is dynamic — reading it would report a VOD as
+      // live (D9). A placeholder window is skipped; if every window is a placeholder there
+      // is no content window and the current window is used as a fallback.
+      var liveWindowIsDynamic = window.isLive() || window.isDynamic
+      var liveWindowIsPlaceholder = window.isPlaceholder
+      var liveWindowStart = window.windowStartTimeMs
+      var liveWindowDuration = window.durationMs
+      if (window.isPlaceholder) {
+        for (i in 0 until timeline.windowCount) {
+          val candidate = Timeline.Window()
+          timeline.getWindow(i, candidate)
+          if (candidate.isPlaceholder) continue
+          liveWindowIsDynamic = candidate.isLive() || candidate.isDynamic
+          liveWindowIsPlaceholder = false
+          liveWindowStart = candidate.windowStartTimeMs
+          liveWindowDuration = candidate.durationMs
+          break
         }
       }
 
-      lastManifestRefreshPeriodCount = periodCount
-      lastManifestRefreshWindowStartMs = liveWindowStartMs
-      lastManifestRefreshWindowEndMs = liveWindowEndMs
+      val isLive = liveWindowIsDynamic
+      val periodCount = timeline.periodCount
+      val liveWindowStartMs = if (liveWindowStart != androidx.media3.common.C.TIME_UNSET) liveWindowStart else null
+      val liveWindowEndMs = if (liveWindowDuration != androidx.media3.common.C.TIME_UNSET && liveWindowStartMs != null) {
+        liveWindowStartMs + liveWindowDuration
+      } else null
 
+      val kind = currentKind()
+
+      // The manifest facts, read from the parsed manifest. This is null when the refresh
+      // fires before the manifest was parsed — the refresh is still emitted, but it does
+      // not consume the content's one-VOD-refresh slot, so the refresh that carries the
+      // manifest's facts is still emitted when the parsed timeline arrives (D9).
       var minUpdatePeriodMs: Long? = null
       var timeShiftBufferDepthMs: Long? = null
       var manifestType: String? = null
@@ -280,11 +287,26 @@ internal class PlaybackProfilerEngine {
         }
       }
 
+      // Guard against non-live timelines emitting more than once per session, per content
+      // kind: an ad manifest's refresh must not consume the content's slot (D9).
+      if (!ManifestRefreshPolicy.shouldEmit(
+          state = manifestRefreshState,
+          kind = kind,
+          isLive = isLive,
+          manifestParsed = manifestType != null,
+          periodCount = periodCount,
+          windowStartMs = liveWindowStartMs,
+          windowEndMs = liveWindowEndMs,
+        )
+      ) {
+        return
+      }
+
       emit(ManifestRefreshV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
         thread = Thread.currentThread().name,
-        contentKind = currentKind(),
+        contentKind = kind,
         periodCount = periodCount,
         liveWindowStartMs = liveWindowStartMs,
         liveWindowEndMs = liveWindowEndMs,
@@ -1349,10 +1371,7 @@ internal class PlaybackProfilerEngine {
     chunkRecords.clear()
     chunkCounter = 0
     lastMediaEndMsByTrackType.clear()
-    lastManifestRefreshPeriodCount = -1
-    lastManifestRefreshWindowStartMs = null
-    lastManifestRefreshWindowEndMs = null
-    hasEmittedVodManifestRefresh = false
+    manifestRefreshState.reset()
     lastPeriodIndex = -1
     seenAdTagHashes.clear()
     emit(SessionStartedV3(
@@ -1604,10 +1623,7 @@ internal class PlaybackProfilerEngine {
     sessionStartRealtimeMs = 0L
     sessionStartEpochMs = 0L
     eventCounter = 0
-    lastManifestRefreshPeriodCount = -1
-    lastManifestRefreshWindowStartMs = null
-    lastManifestRefreshWindowEndMs = null
-    hasEmittedVodManifestRefresh = false
+    manifestRefreshState.reset()
     lastPeriodIndex = -1
     seenAdTagHashes.clear()
     }
