@@ -1,5 +1,7 @@
 package com.exoplayerprofiler.internal.writer
 
+import com.exoplayerprofiler.internal.Health
+
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Message
@@ -9,8 +11,7 @@ import com.exoplayerprofiler.internal.sink.EventSink
 import java.util.concurrent.CopyOnWriteArrayList
 
 private const val MSG_DRAIN = 1
-private const val MSG_SESSION_ENDED = 2
-private const val MSG_CLOSE = 3
+private const val MSG_CLOSE = 2
 
 /** Longest time [WriterThread.close] waits for pending events and sinks to flush. */
 private const val CLOSE_TIMEOUT_MS = 2_000L
@@ -47,13 +48,19 @@ internal class WriterThread private constructor(
     }
 
     /** Number of events dropped because the queue overflowed, since the writer started. */
-    fun queueDropCount(): Long = queue.droppedCount.get().toLong()
+    fun queueDropCount(): Long = queue.droppedCount.toLong()
 
+    /** Overflow drops since the writer started, per event category. */
+    fun queueDropCountsByCategory(): Map<String, Int> = queue.droppedByCategory()
+
+    /**
+     * Ends a session. The end marker goes into the same ordered queue as the session's events, so
+     * the writer finalises the file after exactly the events that were offered before it. A separate
+     * message here let the writer pull the next session's events into this session's file.
+     */
     fun onSessionEnded(sessionId: String, eventCount: Int, header: SessionHeader?) {
-        val msg = handler?.obtainMessage(MSG_SESSION_ENDED)
-        msg?.obj = Pair(sessionId, header)
-        msg?.arg2 = eventCount
-        msg?.sendToTarget()
+        queue.offerControl(SessionEndMarker(sessionId, eventCount, header))
+        handler?.obtainMessage(MSG_DRAIN)?.sendToTarget()
     }
 
     /**
@@ -81,19 +88,11 @@ internal class WriterThread private constructor(
     override fun handleMessage(msg: Message): Boolean {
         when (msg.what) {
             MSG_DRAIN -> drainAndDispatch()
-            MSG_SESSION_ENDED -> {
-                val payload = msg.obj
-                val sessionId = if (payload is Pair<*, *>) payload.first as String else ""
-                val header = if (payload is Pair<*, *>) payload.second as SessionHeader? else null
-                for (sink in sinks) {
-                    try { sink.onSessionEnded(sessionId, msg.arg2, header) } catch (_: Exception) {}
-                }
-            }
             MSG_CLOSE -> {
                 // Drain what is still queued so no event is lost on teardown.
                 drainAndDispatch()
                 for (sink in sinks) {
-                    try { sink.close() } catch (_: Exception) {}
+                    try { sink.close() } catch (e: Exception) { Health.record("writer.close", e) }
                 }
                 quitSafely()
             }
@@ -104,14 +103,25 @@ internal class WriterThread private constructor(
     private fun drainAndDispatch() {
         val buffer = mutableListOf<Any>()
         queue.drainAll(buffer)
-        for (event in buffer) {
-            if (event is SchemaV3Event) {
-                for (sink in sinks) {
-                    try { sink.onEvent(event) } catch (_: Exception) {}
+        // Items arrive in the order they were offered, so a session's end marker is handled only
+        // after that session's events and before the next session's events.
+        for (item in buffer) {
+            when (item) {
+                is SchemaV3Event -> for (sink in sinks) {
+                    try { sink.onEvent(item) } catch (e: Exception) { Health.record("writer.onEvent", e, Health.Kind.SINK) }
+                }
+                is SessionEndMarker -> for (sink in sinks) {
+                    try { sink.onSessionEnded(item.sessionId, item.eventCount, item.header) } catch (e: Exception) { Health.record("writer.onSessionEnded", e, Health.Kind.SINK) }
                 }
             }
         }
     }
+
+    private class SessionEndMarker(
+        val sessionId: String,
+        val eventCount: Int,
+        val header: SessionHeader?,
+    )
 
     companion object {
         @Volatile private var instance: WriterThread? = null

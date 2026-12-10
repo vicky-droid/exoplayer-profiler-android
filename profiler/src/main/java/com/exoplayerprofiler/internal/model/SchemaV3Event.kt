@@ -42,6 +42,24 @@ internal data class SessionEndedV3(
     override val event = "SessionEnded"
 }
 
+/**
+ * The session's attributes and capture settings, written right after SessionStarted. A recovered session
+ * (see SessionJournal) takes its attributes and config from this event, because the header of a session that
+ * never ended is rebuilt from the journal.
+ */
+internal data class SessionConfigV3(
+    override val tMs: Long,
+    override val wallMs: Long,
+    override val thread: String,
+    override val contentKind: String = ContentKind.UNKNOWN,
+    val attributes: Map<String, String>,
+    val captureLevel: String,
+    val maxEventsPerSession: Int,
+) : SchemaV3Event {
+    override val category = "SESSION"
+    override val event = "SessionConfig"
+}
+
 /** Startup markers. */
 internal data class PlaybackClickV3(
     override val tMs: Long,
@@ -62,6 +80,17 @@ internal data class LoadStartedV3(
     val uriRedacted: String,
     val uriHash: String,
     val dataType: String,
+    val retryCount: Int = 0,
+    val httpMethod: String? = null,
+    val byteStart: Long = -1L,
+    val byteLength: Long = -1L,
+    val redirected: Boolean = false,
+    val requestedUriRedacted: String? = null,
+    val requestedUriHash: String? = null,
+    val wasCanceled: Boolean = false,
+    val httpStatus: Int = -1,
+    val errorClass: String? = null,
+    val httpErrorType: String? = null,
 ) : SchemaV3Event {
     override val category = "NETWORK"
     override val event = "LoadStarted"
@@ -76,6 +105,12 @@ internal data class LoadCompletedV3(
     val uriHash: String,
     val bytes: String,
     val dataType: String,
+    val httpMethod: String? = null,
+    val byteStart: Long = -1L,
+    val byteLength: Long = -1L,
+    val redirected: Boolean = false,
+    val requestedUriRedacted: String? = null,
+    val requestedUriHash: String? = null,
 ) : SchemaV3Event {
     override val category = "NETWORK"
     override val event = "LoadCompleted"
@@ -303,6 +338,7 @@ internal data class TrackSwitchV3(
     val toFormatId: String?,
     val reason: Int,
     val bufferMs: Long,
+    val selectionReasonName: String? = null,
 ) : SchemaV3Event {
     override val category = "TRACKS"
     override val event = "Switch"
@@ -440,6 +476,91 @@ internal data class AdSnapshotV3(
     override val event = "Snapshot"
 }
 
+/** Ad tag URL requested event (T3, frozen section 16 contract). */
+internal data class AdTagRequestedV3(
+    override val tMs: Long,
+    override val wallMs: Long,
+    override val thread: String,
+    override val contentKind: String = ContentKind.UNKNOWN,
+    val tagKind: String,
+    val source: String,
+    val uriRedacted: String,
+    val uriHash: String,
+    /** Full URI (for ssai://, allow-listed query keys only). Written only when raw capture is enabled. */
+    val uriRaw: String? = null,
+    val adsId: String? = null,
+) : SchemaV3Event {
+    override val category = "ADS"
+    override val event = "TagRequested"
+
+    companion object {
+        const val KIND_VAST_OR_VMAP = "vast_or_vmap"
+        const val KIND_DAI_SSAI = "dai_ssai"
+        const val KIND_UNKNOWN = "unknown"
+
+        const val SOURCE_MEDIA_ITEM = "media_item"
+        const val SOURCE_AD_LOAD_ERROR = "ad_load_error"
+        /** The tag came from the ad playback state (AdsMediaSource adsId), not from the media item. */
+        const val SOURCE_AD_PERIOD = "ad_period"
+    }
+}
+
+/** Manifest refresh event for live/dynamic streams (plan L1). */
+internal data class ManifestRefreshV3(
+    override val tMs: Long,
+    override val wallMs: Long,
+    override val thread: String,
+    override val contentKind: String = ContentKind.UNKNOWN,
+    val periodCount: Int,
+    val liveWindowStartMs: Long?,
+    val liveWindowEndMs: Long?,
+    val minimumUpdatePeriodMs: Long?,
+    val timeShiftBufferDepthMs: Long?,
+    val isLive: Boolean,
+    val manifestType: String? = null,
+) : SchemaV3Event {
+    override val category = "MANIFEST"
+    override val event = "Refresh"
+}
+
+/** Period transition event (plan L2). */
+internal data class PeriodTransitionV3(
+    override val tMs: Long,
+    override val wallMs: Long,
+    override val thread: String,
+    override val contentKind: String = ContentKind.UNKNOWN,
+    val periodId: String?,
+    val periodIndex: Int,
+    val periodStartMs: Long,
+    val previousPeriodEndMs: Long?,
+    val discontinuityReason: Int,
+) : SchemaV3Event {
+    override val category = "TIMELINE"
+    override val event = "PeriodTransition"
+}
+
+/** Manifest parse and refresh failure error event (plan L3). */
+internal data class ManifestErrorV3(
+    override val tMs: Long,
+    override val wallMs: Long,
+    override val thread: String,
+    override val contentKind: String = ContentKind.UNKNOWN,
+    val dataType: String,
+    val uriRedacted: String,
+    val uriHash: String,
+    val httpStatus: Int,
+    val errorClass: String,
+    val errorMessage: String?,
+    val httpErrorType: String? = null,
+    val wasCanceled: Boolean = false,
+    val redirected: Boolean = false,
+    val requestedUriRedacted: String? = null,
+    val requestedUriHash: String? = null,
+) : SchemaV3Event {
+    override val category = "ERROR"
+    override val event = "ManifestError"
+}
+
 /** Chunk load record, emitted when a chunk load completes. */
 internal data class ChunkLoadedV3(
     override val tMs: Long,
@@ -468,6 +589,14 @@ internal data class ChunkLoadedV3(
     val gapBeforeMs: Long?,
     /** Full URI. Set only when raw capture is allowed (debuggable build); never written to redacted sinks. */
     val uriRaw: String? = null,
+    val httpMethod: String? = null,
+    val retryCount: Int = 0,
+    val redirected: Boolean = false,
+    val finalUriRedacted: String? = null,
+    val finalUriHash: String? = null,
+    val errorClass: String? = null,
+    val httpErrorType: String? = null,
+    val wasCanceled: Boolean = false,
 ) : SchemaV3Event {
     override val category = "CHUNK"
     override val event = "Loaded"

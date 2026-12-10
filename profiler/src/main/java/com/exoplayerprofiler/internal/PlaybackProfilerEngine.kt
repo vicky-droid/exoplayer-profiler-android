@@ -26,7 +26,9 @@ import com.exoplayerprofiler.internal.redact.Redactor
 import com.exoplayerprofiler.internal.sink.EventSink
 import com.exoplayerprofiler.internal.sink.FileSink
 import com.exoplayerprofiler.internal.sink.LogcatSink
+import com.exoplayerprofiler.internal.sink.HeaderTemplate
 import com.exoplayerprofiler.internal.sink.RetentionManager
+import com.exoplayerprofiler.internal.sink.SessionJournal
 import com.exoplayerprofiler.internal.writer.WriterThread
 import com.exoplayerprofiler.ProfilerSink
 import com.exoplayerprofiler.internal.sink.ProfilerSinkAdapter
@@ -75,6 +77,8 @@ internal class PlaybackProfilerEngine {
   private var sessionStartRealtimeMs = 0L
   /** Writer queue drop count when the current session began. */
   private var queueDropBaseline = 0L
+  /** Writer queue drops per category when the current session began. */
+  private var queueDropCategoryBaseline: Map<String, Int> = emptyMap()
   private var sessionStartEpochMs = 0L
   private var playClickTimeMs = 0L
   private var authStartMs = 0L
@@ -93,7 +97,6 @@ internal class PlaybackProfilerEngine {
 
   /** Track switch tracking: last format id per track type (2=video, 1=audio, 3=text). */
   private var lastFormatIdByTrackType = mutableMapOf<Int, String?>()
-  private var droppedFramesCount = 0
   private var lastDroppedFramesEventTimeMs = 0L
 
   /** Chunk tracking: keyed by loadTaskId. */
@@ -122,6 +125,8 @@ internal class PlaybackProfilerEngine {
       var errorMessage: String? = null,
       var gapBeforeMs: Long? = null,
       val uriRaw: String? = null,
+      val httpMethod: String? = null,
+      val retryCount: Int = 0,
   )
 
   private var attachedPlayer: ExoPlayer? = null
@@ -147,7 +152,170 @@ internal class PlaybackProfilerEngine {
   /** Set by a seek; the next rendered frame is recorded as a post-seek first frame (E11). */
   private var awaitingFrameAfterSeek = false
 
+  /** Manifest refresh and period tracking state (L1, L2). */
+  private val manifestRefreshState = ManifestRefreshPolicy.State()
+  private var lastPeriodIndex = -1
+  private val seenAdTagHashes = mutableSetOf<String>()
+
+  private fun emitAdTagFromWindow(eventTime: EventTime, now: Long) {
+    val timeline = eventTime.timeline
+    if (timeline.isEmpty) return
+    val windowIndex = eventTime.windowIndex
+    if (windowIndex < 0 || windowIndex >= timeline.windowCount) return
+    val adWindow = Timeline.Window()
+    timeline.getWindow(windowIndex, adWindow)
+    val adsConfig = adWindow.mediaItem.localConfiguration?.adsConfiguration
+    if (adsConfig == null) {
+      emitAdTagFromAdPeriod(timeline, adWindow, now)
+      return
+    }
+    val candidate = LoadEventMapper.extractAdTagCandidate(
+      isEmptyTimeline = false,
+      isPlaceholder = adWindow.isPlaceholder,
+      adTagUri = adsConfig?.adTagUri?.toString(),
+      adsId = adsConfig?.adsId?.toString(),
+    ) ?: return
+    emitAdTagRequestedIfNew(
+      rawUri = candidate.rawUri,
+      source = AdTagRequestedV3.SOURCE_MEDIA_ITEM,
+      adsId = candidate.adsId,
+      now = now,
+    )
+  }
+
+  private fun emitAdTagFromAdPeriod(timeline: Timeline, window: Timeline.Window, now: Long) {
+    if (window.isPlaceholder || window.firstPeriodIndex < 0) return
+    val period = Timeline.Period()
+    timeline.getPeriod(window.firstPeriodIndex, period)
+    val tag = LoadEventMapper.adTagFromAdsId(period.adPlaybackState.adsId) ?: return
+    emitAdTagRequestedIfNew(
+      rawUri = tag,
+      source = AdTagRequestedV3.SOURCE_AD_PERIOD,
+      adsId = null,
+      now = now,
+    )
+  }
+
+  private fun emitAdTagRequestedIfNew(
+    rawUri: String,
+    source: String,
+    adsId: String?,
+    now: Long,
+  ) {
+    val event = LoadEventMapper.buildAdTagRequested(
+      tMs = sessionTime(now),
+      wallMs = System.currentTimeMillis(),
+      thread = Thread.currentThread().name,
+      contentKind = currentKind(),
+      rawUri = rawUri,
+      source = source,
+      adsId = adsId,
+      includeRawUri = rawChunkUris,
+      seenUriHashes = seenAdTagHashes,
+    ) ?: return
+    emit(event, now)
+  }
+
   private val listener = object : AnalyticsListener {
+    override fun onTimelineChanged(eventTime: EventTime, reason: Int) { synchronized(this@PlaybackProfilerEngine) {
+      val now = eventTime.realtimeMs
+      val timeline = eventTime.timeline
+      if (timeline.isEmpty) return
+      emitAdTagFromWindow(eventTime, now)
+
+      val window = Timeline.Window()
+      val windowIndex = eventTime.currentWindowIndex.coerceIn(0, timeline.windowCount - 1)
+      timeline.getWindow(windowIndex, window)
+
+      // Liveness comes from a CONTENT window. During an IMA session the current window can
+      // be the ad placeholder, whose timeline is dynamic — reading it would report a VOD as
+      // live (D9). A placeholder window is skipped; if every window is a placeholder there
+      // is no content window and the current window is used as a fallback.
+      var liveWindowIsDynamic = window.isLive() || window.isDynamic
+      var liveWindowIsPlaceholder = window.isPlaceholder
+      var liveWindowStart = window.windowStartTimeMs
+      var liveWindowDuration = window.durationMs
+      if (window.isPlaceholder) {
+        for (i in 0 until timeline.windowCount) {
+          val candidate = Timeline.Window()
+          timeline.getWindow(i, candidate)
+          if (candidate.isPlaceholder) continue
+          liveWindowIsDynamic = candidate.isLive() || candidate.isDynamic
+          liveWindowIsPlaceholder = false
+          liveWindowStart = candidate.windowStartTimeMs
+          liveWindowDuration = candidate.durationMs
+          break
+        }
+      }
+
+      val isLive = liveWindowIsDynamic
+      val periodCount = timeline.periodCount
+      val liveWindowStartMs = if (liveWindowStart != androidx.media3.common.C.TIME_UNSET) liveWindowStart else null
+      val liveWindowEndMs = if (liveWindowDuration != androidx.media3.common.C.TIME_UNSET && liveWindowStartMs != null) {
+        liveWindowStartMs + liveWindowDuration
+      } else null
+
+      val kind = currentKind()
+
+      // The manifest facts, read from the parsed manifest. This is null when the refresh
+      // fires before the manifest was parsed — the refresh is still emitted, but it does
+      // not consume the content's one-VOD-refresh slot, so the refresh that carries the
+      // manifest's facts is still emitted when the parsed timeline arrives (D9).
+      var minUpdatePeriodMs: Long? = null
+      var timeShiftBufferDepthMs: Long? = null
+      var manifestType: String? = null
+
+      val manifest = attachedPlayer?.currentManifest
+      if (manifest != null) {
+        val className = manifest.javaClass.name
+        if (className.contains("DashManifest")) {
+          manifestType = "DASH"
+          try {
+            val field = manifest.javaClass.getField("minUpdatePeriodMs")
+            val v = field.getLong(manifest)
+            if (v != androidx.media3.common.C.TIME_UNSET && v > 0) minUpdatePeriodMs = v
+          } catch (_: Exception) {}
+          try {
+            val field = manifest.javaClass.getField("timeShiftBufferDepthMs")
+            val v = field.getLong(manifest)
+            if (v != androidx.media3.common.C.TIME_UNSET && v > 0) timeShiftBufferDepthMs = v
+          } catch (_: Exception) {}
+        } else if (className.contains("HlsPlaylist") || className.contains("HlsMediaPlaylist")) {
+          manifestType = "HLS"
+        } else {
+          manifestType = manifest.javaClass.simpleName
+        }
+      }
+
+      // Guard against non-live timelines emitting more than once per session, per content
+      // kind: an ad manifest's refresh must not consume the content's slot (D9).
+      if (!ManifestRefreshPolicy.shouldEmit(
+          state = manifestRefreshState,
+          kind = kind,
+          isLive = isLive,
+          manifestParsed = manifestType != null,
+          periodCount = periodCount,
+          windowStartMs = liveWindowStartMs,
+          windowEndMs = liveWindowEndMs,
+        )
+      ) {
+        return
+      }
+
+      emit(ManifestRefreshV3(
+        tMs = sessionTime(now),
+        wallMs = System.currentTimeMillis(),
+        thread = Thread.currentThread().name,
+        contentKind = kind,
+        periodCount = periodCount,
+        liveWindowStartMs = liveWindowStartMs,
+        liveWindowEndMs = liveWindowEndMs,
+        minimumUpdatePeriodMs = minUpdatePeriodMs,
+        timeShiftBufferDepthMs = timeShiftBufferDepthMs,
+        isLive = isLive,
+        manifestType = manifestType,
+      ), now)
+    }}
     override fun onRenderedFirstFrame(eventTime: EventTime, output: Any, presentationTimeUs: Long) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
       val firstOfSession = firstFrameTimeMs == 0L
@@ -166,52 +334,53 @@ internal class PlaybackProfilerEngine {
       }
     }
 
-    @Suppress("DEPRECATION")
-    @Deprecated("")
-    override fun onLoadStarted(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) { synchronized(this@PlaybackProfilerEngine) {
+    override fun onLoadStarted(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData, retryCount: Int) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      if (mediaLoadData.dataType == 4) { // manifest
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) {
         if (manifestLoadStartMs == 0L) manifestLoadStartMs = now
       }
-      if (mediaLoadData.dataType == 1) { // media segment
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA) {
         if (firstSegmentStartMs == 0L) firstSegmentStartMs = now
       }
-      if (mediaLoadData.dataType == 2) { // media initialization segment
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION) {
         if (initSegmentStartMs == 0L) initSegmentStartMs = now
       }
-      val isDrm = mediaLoadData.dataType == 3 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
-      val dataTypeStr = when {
-        mediaLoadData.dataType == 4 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST -> ChunkRecord.DATA_TYPE_MANIFEST
-        mediaLoadData.dataType == 1 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA -> ChunkRecord.DATA_TYPE_MEDIA
-        mediaLoadData.dataType == 2 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION -> ChunkRecord.DATA_TYPE_INIT
-        isDrm -> ChunkRecord.DATA_TYPE_DRM
-        else -> ChunkRecord.DATA_TYPE_OTHER
-      }
-      val rawUri = loadEventInfo.uri.toString()
+      val isDrm = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
+      val dataTypeStr = LoadEventMapper.mapDataType(mediaLoadData.dataType)
+      val dataSpec = loadEventInfo.dataSpec
+      val httpMethod = LoadEventMapper.mapHttpMethod(dataSpec.httpMethod)
+      val byteStart = dataSpec.position
+      val byteLength = dataSpec.length
+      val rawUri = (loadEventInfo.uri as android.net.Uri?)?.toString()
+        ?: (dataSpec.uri as android.net.Uri?)?.toString()
+        ?: ""
       val redactedUri = if (isDrm) Redactor.redactDrmUrl(rawUri) else Redactor.redactUri(rawUri)
+      val uriHash = Redactor.hashUri(rawUri)
+
       emit(LoadStartedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
         thread = Thread.currentThread().name,
         contentKind = currentKind(),
         uriRedacted = redactedUri,
-        uriHash = Redactor.hashUri(rawUri),
+        uriHash = uriHash,
         dataType = dataTypeStr,
+        retryCount = retryCount,
+        httpMethod = httpMethod,
+        byteStart = byteStart,
+        byteLength = byteLength,
       ), now)
 
       // Track chunk for gap analysis
       val loadTaskId = loadEventInfo.loadTaskId
       val mimeType = mediaLoadData.trackFormat?.sampleMimeType ?: ""
       val trackType = when {
-        (mediaLoadData.dataType == 4) -> 0 // manifest
+        (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) -> 0
         mimeType.contains("video") -> 2
         mimeType.contains("audio") -> 1
         else -> 0
       }
       val trackFormatId = mediaLoadData.trackFormat?.id
-      // Byte range and media time not available from MediaLoadData in this version
-      val byteStart = -1L
-      val byteLength = -1L
       val mediaStartMs = mediaLoadData.mediaStartTimeMs
       val mediaEndMs = mediaLoadData.mediaEndTimeMs
       val durationMs = -1L
@@ -231,13 +400,12 @@ internal class PlaybackProfilerEngine {
         trackType = when {
           trackType == 2 -> ChunkRecord.TRACK_TYPE_VIDEO
           trackType == 1 -> ChunkRecord.TRACK_TYPE_AUDIO
-          trackType == 0 -> ChunkRecord.TRACK_TYPE_UNKNOWN
           else -> ChunkRecord.TRACK_TYPE_UNKNOWN
         },
         intTrackType = trackType,
         trackFormatId = trackFormatId,
         uriRedacted = redactedUri,
-        uriHash = Redactor.hashUri(rawUri),
+        uriHash = uriHash,
         byteStart = byteStart,
         byteLength = byteLength,
         mediaStartMs = mediaStartMs,
@@ -245,52 +413,52 @@ internal class PlaybackProfilerEngine {
         durationMs = durationMs,
         requestStartMs = sessionTime(now),
         gapBeforeMs = gapBeforeMs,
+        httpMethod = httpMethod,
+        retryCount = retryCount,
       )
       }
     }
 
     override fun onLoadCompleted(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      if (mediaLoadData.dataType == 4) {
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) {
         if (manifestLoadEndMs == 0L) manifestLoadEndMs = now
       }
-      if (mediaLoadData.dataType == 1) {
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA) {
         chunkCount++
         if (firstSegmentEndMs == 0L) firstSegmentEndMs = now
       }
-      if (mediaLoadData.dataType == 2) {
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION) {
         chunkCount++
         if (initSegmentEndMs == 0L) initSegmentEndMs = now
       }
-      val isDrm = mediaLoadData.dataType == 3 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
-      val dataTypeStr = when {
-        mediaLoadData.dataType == 4 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST -> ChunkRecord.DATA_TYPE_MANIFEST
-        mediaLoadData.dataType == 1 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA -> ChunkRecord.DATA_TYPE_MEDIA
-        mediaLoadData.dataType == 2 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION -> ChunkRecord.DATA_TYPE_INIT
-        isDrm -> ChunkRecord.DATA_TYPE_DRM
-        else -> ChunkRecord.DATA_TYPE_OTHER
-      }
-      val rawUri = loadEventInfo.uri.toString()
-      val redactedUri = if (isDrm) Redactor.redactDrmUrl(rawUri) else Redactor.redactUri(rawUri)
-
-      val singleHeaders = mutableMapOf<String, String>()
-      for ((k, vList) in loadEventInfo.responseHeaders) {
-        if (vList.isNotEmpty()) {
-          singleHeaders[k] = vList.first()
-        }
-      }
-      val safeHeaders = Redactor.redactHeaders(singleHeaders)
+      val isDrm = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
+      val dataTypeStr = LoadEventMapper.mapDataType(mediaLoadData.dataType)
+      val dataSpec = loadEventInfo.dataSpec
+      val httpMethod = LoadEventMapper.mapHttpMethod(dataSpec.httpMethod)
+      val redirect = LoadEventMapper.classifyUriRedirect(
+        requestedUri = (dataSpec.uri as android.net.Uri?)?.toString(),
+        finalUri = (loadEventInfo.uri as android.net.Uri?)?.toString(),
+        isDrm = isDrm,
+      )
+      val safeHeaders = LoadEventMapper.redactResponseHeaders(loadEventInfo.responseHeaders)
 
       emit(LoadCompletedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
         thread = Thread.currentThread().name,
         contentKind = currentKind(),
-        uriRedacted = redactedUri,
-        uriHash = Redactor.hashUri(rawUri),
+        uriRedacted = redirect.finalUriRedacted,
+        uriHash = redirect.finalUriHash,
         // Chunked responses have no Content-Length, so use the bytes actually read.
         bytes = if (loadEventInfo.bytesLoaded > 0) loadEventInfo.bytesLoaded.toString() else safeHeaders["Content-Length"] ?: "",
         dataType = dataTypeStr,
+        httpMethod = httpMethod,
+        byteStart = dataSpec.position,
+        byteLength = dataSpec.length,
+        redirected = redirect.redirected,
+        requestedUriRedacted = if (redirect.redirected) redirect.requestedUriRedacted else null,
+        requestedUriHash = if (redirect.redirected) redirect.requestedUriHash else null,
       ), now)
 
       // Complete chunk record and emit ChunkLoadedV3
@@ -335,6 +503,11 @@ internal class PlaybackProfilerEngine {
           outcome = ChunkRecord.OUTCOME_COMPLETED,
           errorMessage = null,
           gapBeforeMs = chunk.gapBeforeMs,
+          httpMethod = chunk.httpMethod,
+          retryCount = chunk.retryCount,
+          redirected = redirect.redirected,
+          finalUriRedacted = if (redirect.redirected) redirect.finalUriRedacted else null,
+          finalUriHash = if (redirect.redirected) redirect.finalUriHash else null,
         ), now)
         chunkCounter++
       }
@@ -404,14 +577,15 @@ internal class PlaybackProfilerEngine {
       // Media3 reports ABR changes on the decoder input path too; some changes reach
       // only this callback. Share the per-track map with the downstream path so a
       // change is recorded once, whichever callback fires first.
-      recordVideoFormatSwitch(now, format.id)
+      recordVideoFormatSwitch(now, format.id, eventTime.totalBufferedDurationMs)
       }
     }
 
-    private fun recordVideoFormatSwitch(now: Long, formatId: String?) {
+    private fun recordVideoFormatSwitch(now: Long, formatId: String?, totalBufferedDurationMs: Long) {
       val trackType = 2
       val previousId = lastFormatIdByTrackType[trackType]
       if (previousId != null && formatId != null && previousId != formatId) {
+        val reason = androidx.media3.common.C.SELECTION_REASON_UNKNOWN
         emit(TrackSwitchV3(
           tMs = sessionTime(now),
           wallMs = System.currentTimeMillis(),
@@ -420,8 +594,9 @@ internal class PlaybackProfilerEngine {
           trackType = trackType,
           fromFormatId = previousId,
           toFormatId = formatId,
-          reason = 1,
-          bufferMs = 0,
+          reason = reason,
+          bufferMs = LoadEventMapper.mapBufferedDurationMs(totalBufferedDurationMs),
+          selectionReasonName = LoadEventMapper.mapSelectionReason(reason),
         ), now)
       }
       if (formatId != null) lastFormatIdByTrackType[trackType] = formatId
@@ -472,6 +647,9 @@ internal class PlaybackProfilerEngine {
 
     override fun onPlaybackStateChanged(eventTime: EventTime, playbackState: Int) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
+      // Playback starting again on the attached player after its session ended is a replay: it gets a new session.
+      // Media3 Player.STATE_BUFFERING == 2, STATE_READY == 3.
+      if (playbackState == 2 || playbackState == 3) reopenSessionIfEnded()
       emit(PlaybackStateChangedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
@@ -485,7 +663,7 @@ internal class PlaybackProfilerEngine {
         try {
           endSession()
         } catch (e: Exception) {
-          Log.w("PlaybackProfiler", "Session finalisation on end failed: ${e.javaClass.simpleName}")
+          Health.record("engine.endOnPlaybackEnded", e)
         }
       }
       }
@@ -585,16 +763,17 @@ internal class PlaybackProfilerEngine {
 
     override fun onDroppedVideoFrames(eventTime: EventTime, droppedFrames: Int, elapsedMs: Long) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      if (droppedFrames > droppedFramesCount) {
+      // Media3 reports the frames dropped since its previous call (a delta, not a running total), so
+      // each callback is emitted as-is. A running-total comparison here lost drops after the first call.
+      if (droppedFrames > 0) {
         emit(DroppedFramesV3(
           tMs = sessionTime(now),
           wallMs = System.currentTimeMillis(),
           thread = Thread.currentThread().name,
           contentKind = currentKind(),
-          droppedFrames = droppedFrames - droppedFramesCount,
+          droppedFrames = droppedFrames,
           elapsedMs = elapsedMs,
         ), now)
-        droppedFramesCount = droppedFrames
         lastDroppedFramesEventTimeMs = now
       }
       }
@@ -627,47 +806,57 @@ internal class PlaybackProfilerEngine {
 
     override fun onLoadCanceled(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      val isDrm = mediaLoadData.dataType == 3 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
-      val dataTypeStr = when {
-        mediaLoadData.dataType == 4 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST -> ChunkRecord.DATA_TYPE_MANIFEST
-        mediaLoadData.dataType == 1 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA -> ChunkRecord.DATA_TYPE_MEDIA
-        mediaLoadData.dataType == 2 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION -> ChunkRecord.DATA_TYPE_INIT
-        isDrm -> ChunkRecord.DATA_TYPE_DRM
-        else -> ChunkRecord.DATA_TYPE_OTHER
-      }
-      val rawUri = loadEventInfo.uri.toString()
-      val redactedUri = if (isDrm) Redactor.redactDrmUrl(rawUri) else Redactor.redactUri(rawUri)
+      val isDrm = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
+      val dataTypeStr = LoadEventMapper.mapDataType(mediaLoadData.dataType)
+      val dataSpec = loadEventInfo.dataSpec
+      val httpMethod = LoadEventMapper.mapHttpMethod(dataSpec.httpMethod)
+      val redirect = LoadEventMapper.classifyUriRedirect(
+        requestedUri = (dataSpec.uri as android.net.Uri?)?.toString(),
+        finalUri = (loadEventInfo.uri as android.net.Uri?)?.toString(),
+        isDrm = isDrm,
+      )
+      val loadTaskId = loadEventInfo.loadTaskId
+      val chunk = chunkRecords.remove(loadTaskId)
+      val retryCount = chunk?.retryCount ?: 0
+
       emit(LoadStartedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
         thread = Thread.currentThread().name,
         contentKind = currentKind(),
-        uriRedacted = redactedUri,
-        uriHash = Redactor.hashUri(rawUri),
+        uriRedacted = redirect.finalUriRedacted,
+        uriHash = redirect.finalUriHash,
         dataType = "${dataTypeStr}_CANCELED",
+        retryCount = retryCount,
+        httpMethod = httpMethod,
+        byteStart = dataSpec.position,
+        byteLength = dataSpec.length,
+        redirected = redirect.redirected,
+        requestedUriRedacted = if (redirect.redirected) redirect.requestedUriRedacted else null,
+        requestedUriHash = if (redirect.redirected) redirect.requestedUriHash else null,
+        wasCanceled = true,
       ), now)
 
       // Complete chunk as canceled
-      val loadTaskId = loadEventInfo.loadTaskId
-      chunkRecords.remove(loadTaskId)?.let { chunk ->
+      chunk?.let {
         emit(ChunkLoadedV3(
           tMs = sessionTime(now),
           wallMs = System.currentTimeMillis(),
           thread = Thread.currentThread().name,
           contentKind = currentKind(),
           chunkId = chunkCounter,
-          dataType = chunk.dataType,
-          trackType = chunk.trackType,
-          trackFormatId = chunk.trackFormatId,
-          uriRedacted = chunk.uriRedacted,
-          uriHash = chunk.uriHash,
-          uriRaw = if (rawChunkUris) chunk.uriRaw else null,
-          byteStart = chunk.byteStart,
-          byteLength = chunk.byteLength,
-          mediaStartMs = chunk.mediaStartMs,
-          mediaEndMs = chunk.mediaEndMs,
-          durationMs = chunk.durationMs,
-          requestStartMs = chunk.requestStartMs,
+          dataType = it.dataType,
+          trackType = it.trackType,
+          trackFormatId = it.trackFormatId,
+          uriRedacted = it.uriRedacted,
+          uriHash = it.uriHash,
+          uriRaw = if (rawChunkUris) it.uriRaw else null,
+          byteStart = it.byteStart,
+          byteLength = it.byteLength,
+          mediaStartMs = it.mediaStartMs,
+          mediaEndMs = it.mediaEndMs,
+          durationMs = it.durationMs,
+          requestStartMs = it.requestStartMs,
           loadDurationMs = 0L,
           bytesLoaded = 0L,
           throughputKbps = 0L,
@@ -675,7 +864,13 @@ internal class PlaybackProfilerEngine {
           cacheHint = null,
           outcome = ChunkRecord.OUTCOME_CANCELED,
           errorMessage = null,
-          gapBeforeMs = chunk.gapBeforeMs,
+          gapBeforeMs = it.gapBeforeMs,
+          httpMethod = it.httpMethod,
+          retryCount = it.retryCount,
+          redirected = redirect.redirected,
+          finalUriRedacted = if (redirect.redirected) redirect.finalUriRedacted else null,
+          finalUriHash = if (redirect.redirected) redirect.finalUriHash else null,
+          wasCanceled = true,
         ), now)
         chunkCounter++
       }
@@ -684,55 +879,112 @@ internal class PlaybackProfilerEngine {
 
     override fun onLoadError(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData, error: IOException, canceled: Boolean) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      val isDrm = mediaLoadData.dataType == 3 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
-      val dataTypeStr = when {
-        mediaLoadData.dataType == 4 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST -> ChunkRecord.DATA_TYPE_MANIFEST
-        mediaLoadData.dataType == 1 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA -> ChunkRecord.DATA_TYPE_MEDIA
-        mediaLoadData.dataType == 2 || mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION -> ChunkRecord.DATA_TYPE_INIT
-        isDrm -> ChunkRecord.DATA_TYPE_DRM
-        else -> ChunkRecord.DATA_TYPE_OTHER
+      val isDrm = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
+      val isManifest = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST
+      val dataTypeStr = LoadEventMapper.mapDataType(mediaLoadData.dataType)
+      val dataSpec = loadEventInfo.dataSpec
+      val httpMethod = LoadEventMapper.mapHttpMethod(dataSpec.httpMethod)
+      val redirect = LoadEventMapper.classifyUriRedirect(
+        requestedUri = (dataSpec.uri as android.net.Uri?)?.toString(),
+        finalUri = (loadEventInfo.uri as android.net.Uri?)?.toString(),
+        isDrm = isDrm,
+      )
+      val failure = LoadEventMapper.extractHttpFailureInfo(error, loadEventInfo.responseHeaders)
+      val userCanceled = LoadEventMapper.isUserCancel(mediaLoadData.dataType, canceled)
+      val loadTaskId = loadEventInfo.loadTaskId
+      val chunk = chunkRecords.remove(loadTaskId)
+      val retryCount = chunk?.retryCount ?: 0
+
+      if (isManifest) {
+        emit(ManifestErrorV3(
+          tMs = sessionTime(now),
+          wallMs = System.currentTimeMillis(),
+          thread = Thread.currentThread().name,
+          contentKind = currentKind(),
+          dataType = ChunkRecord.DATA_TYPE_MANIFEST,
+          uriRedacted = redirect.finalUriRedacted,
+          uriHash = redirect.finalUriHash,
+          httpStatus = failure.httpStatus,
+          errorClass = failure.errorClass,
+          errorMessage = failure.errorMessage,
+          httpErrorType = failure.httpErrorType,
+          wasCanceled = userCanceled,
+          redirected = redirect.redirected,
+          requestedUriRedacted = if (redirect.redirected) redirect.requestedUriRedacted else null,
+          requestedUriHash = if (redirect.redirected) redirect.requestedUriHash else null,
+        ), now)
       }
-      val rawUri = loadEventInfo.uri.toString()
-      val redactedUri = if (isDrm) Redactor.redactDrmUrl(rawUri) else Redactor.redactUri(rawUri)
+
+      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_AD) {
+        val adTagRawUri = (dataSpec.uri as android.net.Uri?)?.toString()
+          ?: (loadEventInfo.uri as android.net.Uri?)?.toString()
+        if (!adTagRawUri.isNullOrBlank()) {
+          emitAdTagRequestedIfNew(
+            rawUri = adTagRawUri,
+            source = AdTagRequestedV3.SOURCE_AD_LOAD_ERROR,
+            adsId = null,
+            now = now,
+          )
+        }
+      }
+
       emit(LoadStartedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
         thread = Thread.currentThread().name,
         contentKind = currentKind(),
-        uriRedacted = redactedUri,
-        uriHash = Redactor.hashUri(rawUri),
+        uriRedacted = redirect.finalUriRedacted,
+        uriHash = redirect.finalUriHash,
         dataType = "${dataTypeStr}_ERROR",
+        retryCount = retryCount,
+        httpMethod = httpMethod,
+        byteStart = dataSpec.position,
+        byteLength = dataSpec.length,
+        redirected = redirect.redirected,
+        requestedUriRedacted = if (redirect.redirected) redirect.requestedUriRedacted else null,
+        requestedUriHash = if (redirect.redirected) redirect.requestedUriHash else null,
+        wasCanceled = userCanceled,
+        httpStatus = failure.httpStatus,
+        errorClass = failure.errorClass,
+        httpErrorType = failure.httpErrorType,
       ), now)
 
       // Complete chunk as error
-      val loadTaskId = loadEventInfo.loadTaskId
-      chunkRecords.remove(loadTaskId)?.let { chunk ->
+      chunk?.let {
         emit(ChunkLoadedV3(
           tMs = sessionTime(now),
           wallMs = System.currentTimeMillis(),
           thread = Thread.currentThread().name,
           contentKind = currentKind(),
           chunkId = chunkCounter,
-          dataType = chunk.dataType,
-          trackType = chunk.trackType,
-          trackFormatId = chunk.trackFormatId,
-          uriRedacted = chunk.uriRedacted,
-          uriHash = chunk.uriHash,
-          uriRaw = if (rawChunkUris) chunk.uriRaw else null,
-          byteStart = chunk.byteStart,
-          byteLength = chunk.byteLength,
-          mediaStartMs = chunk.mediaStartMs,
-          mediaEndMs = chunk.mediaEndMs,
-          durationMs = chunk.durationMs,
-          requestStartMs = chunk.requestStartMs,
+          dataType = it.dataType,
+          trackType = it.trackType,
+          trackFormatId = it.trackFormatId,
+          uriRedacted = it.uriRedacted,
+          uriHash = it.uriHash,
+          uriRaw = if (rawChunkUris) it.uriRaw else null,
+          byteStart = it.byteStart,
+          byteLength = it.byteLength,
+          mediaStartMs = it.mediaStartMs,
+          mediaEndMs = it.mediaEndMs,
+          durationMs = it.durationMs,
+          requestStartMs = it.requestStartMs,
           loadDurationMs = 0L,
           bytesLoaded = 0L,
           throughputKbps = 0L,
-          httpStatus = -1,
+          httpStatus = failure.httpStatus,
           cacheHint = null,
           outcome = ChunkRecord.OUTCOME_ERROR,
-          errorMessage = Redactor.redactErrorMessage(error.message),
-          gapBeforeMs = chunk.gapBeforeMs,
+          errorMessage = failure.errorMessage,
+          gapBeforeMs = it.gapBeforeMs,
+          httpMethod = it.httpMethod,
+          retryCount = it.retryCount,
+          redirected = redirect.redirected,
+          finalUriRedacted = if (redirect.redirected) redirect.finalUriRedacted else null,
+          finalUriHash = if (redirect.redirected) redirect.finalUriHash else null,
+          errorClass = failure.errorClass,
+          httpErrorType = failure.httpErrorType,
+          wasCanceled = userCanceled,
         ), now)
         chunkCounter++
       }
@@ -754,6 +1006,7 @@ internal class PlaybackProfilerEngine {
       }
       val previousId = lastFormatIdByTrackType[trackType]
       if (previousId != null && previousId != formatId && formatId != null) {
+        val reason = mediaLoadData.trackSelectionReason
         emit(TrackSwitchV3(
           tMs = sessionTime(now),
           wallMs = System.currentTimeMillis(),
@@ -762,8 +1015,9 @@ internal class PlaybackProfilerEngine {
           trackType = trackType,
           fromFormatId = previousId,
           toFormatId = formatId,
-          reason = 1,
-          bufferMs = 0,
+          reason = reason,
+          bufferMs = LoadEventMapper.mapBufferedDurationMs(eventTime.totalBufferedDurationMs),
+          selectionReasonName = LoadEventMapper.mapSelectionReason(reason),
         ), now)
       }
       lastFormatIdByTrackType[trackType] = formatId
@@ -789,6 +1043,48 @@ internal class PlaybackProfilerEngine {
     @Deprecated("")
     override fun onPositionDiscontinuity(eventTime: EventTime, reason: Int) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
+      val periodUid = eventTime.currentMediaPeriodId?.periodUid ?: eventTime.mediaPeriodId?.periodUid
+      val currentPeriodIndex = if (periodUid != null && !eventTime.timeline.isEmpty) {
+        eventTime.timeline.getIndexOfPeriod(periodUid)
+      } else {
+        attachedPlayer?.currentPeriodIndex ?: 0
+      }
+      val isPeriodTransition = reason == 0 || (lastPeriodIndex >= 0 && currentPeriodIndex != lastPeriodIndex)
+
+      if (isPeriodTransition && !eventTime.timeline.isEmpty && currentPeriodIndex >= 0 && currentPeriodIndex < eventTime.timeline.periodCount) {
+        val timeline = eventTime.timeline
+        val period = Timeline.Period()
+        timeline.getPeriod(currentPeriodIndex, period)
+        val periodId = period.id?.toString() ?: period.uid?.toString()
+        val periodStartMs = period.positionInWindowMs.coerceAtLeast(0L)
+
+        val previousPeriodEndMs: Long? = if (currentPeriodIndex > 0) {
+          val prevPeriod = Timeline.Period()
+          timeline.getPeriod(currentPeriodIndex - 1, prevPeriod)
+          val dur = prevPeriod.durationMs
+          if (dur != androidx.media3.common.C.TIME_UNSET && dur > 0) {
+            prevPeriod.positionInWindowMs + dur
+          } else {
+            null
+          }
+        } else {
+          null
+        }
+
+        emit(PeriodTransitionV3(
+          tMs = sessionTime(now),
+          wallMs = System.currentTimeMillis(),
+          thread = Thread.currentThread().name,
+          contentKind = currentKind(),
+          periodId = periodId,
+          periodIndex = currentPeriodIndex,
+          periodStartMs = periodStartMs,
+          previousPeriodEndMs = previousPeriodEndMs,
+          discontinuityReason = reason,
+        ), now)
+      }
+      lastPeriodIndex = currentPeriodIndex
+
       emit(PositionDiscontinuityV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
@@ -805,7 +1101,7 @@ internal class PlaybackProfilerEngine {
       try {
         endSession()
       } catch (e: Exception) {
-        Log.w("PlaybackProfiler", "Session finalisation on release failed: ${e.javaClass.simpleName}")
+        Health.record("engine.endOnRelease", e)
       }
       attachedPlayer = null
       }
@@ -891,6 +1187,11 @@ internal class PlaybackProfilerEngine {
       // Metadata - not tracked
       }
     }
+
+    override fun onMediaItemTransition(eventTime: EventTime, mediaItem: androidx.media3.common.MediaItem?, reason: Int) { synchronized(this@PlaybackProfilerEngine) {
+      emitAdTagFromWindow(eventTime, eventTime.realtimeMs)
+      }
+    }
   }
 
   /**
@@ -908,6 +1209,16 @@ internal class PlaybackProfilerEngine {
   /** True only in debuggable builds that allow raw capture; set when the writer starts. */
   private var rawChunkUris = false
 
+  /**
+   * True when the unredacted URIs may be delivered to the public sinks: a debuggable build, raw
+   * capture asked for, and an upload endpoint on this machine. Anything else stays redacted, so a
+   * token never reaches a remote endpoint.
+   */
+  private fun rawCaptureToLocalUploadEnabled(debuggable: Boolean): Boolean {
+    if (!debuggable || config?.captureRawLocal != true) return false
+    return isLoopbackUploadUrl(config?.uploadUrl)
+  }
+
   private fun ensureWriterThread(): WriterThread? {
     if (writerThread != null) return writerThread
     if (writerInitFailed) return null
@@ -916,13 +1227,20 @@ internal class PlaybackProfilerEngine {
       val debuggable = ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
       val sinks = CopyOnWriteArrayList<EventSink>()
       val profilerDir = File(ctx.filesDir, "playback_profiler")
-      // File sink is always enabled when the profiler is active
-      fileSink = FileSink(
-        profilerDir,
-        redacted = true,
-        maxEvents = config?.maxEventsPerSession?.coerceAtLeast(100) ?: 10_000,
-      ).also { it.outputListener = sinkAdapter }
-      sinks.add(fileSink!!)
+      val maxEvents = config?.maxEventsPerSession?.coerceAtLeast(100) ?: 10_000
+      // The redacted file is always written: it is the artefact safe to share.
+      val redactedSink = FileSink(profilerDir, redacted = true, maxEvents = maxEvents)
+      sinks.add(redactedSink)
+      fileSink = redactedSink
+      // A raw file carries the unredacted URIs. It exists only for a debuggable build that asked for
+      // raw capture and uploads to this machine, so a token never leaves the device.
+      val rawSink = if (rawCaptureToLocalUploadEnabled(debuggable)) {
+        FileSink(profilerDir, redacted = false, maxEvents = maxEvents, journalEnabled = false).also { sinks.add(it) }
+      } else null
+      // The public sinks receive exactly one session JSON: the raw one when raw capture to a local
+      // endpoint is enabled, otherwise the redacted one.
+      redactedSink.outputListener = if (rawSink == null) sinkAdapter else null
+      rawSink?.outputListener = sinkAdapter
       retentionManager = RetentionManager(
         profilerDir,
         config?.retentionSessions ?: 20,
@@ -935,6 +1253,28 @@ internal class PlaybackProfilerEngine {
       }
 
       val wt = WriterThread.getOrCreate("PlaybackProfilerWriter", 4096, sinks)
+      // Sessions left unfinished by an earlier run (force-stop, crash) are rebuilt from their journals.
+      // The task is posted before this run offers any event, so this run's own journal cannot be picked up.
+      val template = HeaderTemplate(
+        packageName = ctx.packageName,
+        media3Version = "1.11.0",
+        androidVersion = Build.VERSION.RELEASE,
+        apiLevel = Build.VERSION.SDK_INT,
+        config = ConfigSnapshot(
+          captureLevel = config?.captureLevel?.name ?: "FULL",
+          maxEventsPerSession = config?.maxEventsPerSession ?: 10_000,
+        ),
+        redacted = true,
+      )
+      // Recovered sessions go to the same sinks as live ones (so uploads see them), then retention runs.
+      val retention = retentionManager
+      wt.post {
+        try {
+          if (SessionJournal.recoverAll(profilerDir, template, sinkAdapter) > 0) retention?.enforce()
+        } catch (e: Exception) {
+          Health.record("engine.recovery", e, Health.Kind.RECOVERY)
+        }
+      }
       rawChunkUris = debuggable && config?.captureRawLocal == true
       writerThread = wt
       wt
@@ -942,7 +1282,7 @@ internal class PlaybackProfilerEngine {
       // Log once and stop retrying on every event; the profiler stays initialised.
       writerInitFailed = true
       fileErrorCount++
-      Log.w("PlaybackProfiler", "Failed to start writer thread / sinks: ${e.javaClass.simpleName}")
+      Health.record("engine.writerInit", e)
       null
     }
   }
@@ -954,21 +1294,23 @@ internal class PlaybackProfilerEngine {
   /** Offer a typed event to the writer thread. No JSON serialisation or I/O happens here. */
   private fun emit(event: SchemaV3Event, realtimeMs: Long = SystemClock.elapsedRealtime()) {
     if (!isActive()) return
-    // Honour captureLevel (E1). STARTUP_ONLY stops emitting after the first
-    // frame; ERROR keeps only error-related categories.
-    val level = config?.captureLevel ?: CaptureLevel.FULL
-    when (level) {
-      CaptureLevel.STARTUP_ONLY -> {
-        if (firstFrameTimeMs > 0L && event.category != "DRM" && event.category != "NETWORK") return
-      }
-      CaptureLevel.ERROR -> {
-        if (event.category != "DRM" && event.category != "NETWORK") return
-      }
-      CaptureLevel.FULL -> {}
-    }
+    // No open session (before the first attach, or after STATE_ENDED): the event has no session clock, so it
+    // is dropped rather than written into the next session's file (C3). beginSession sets the clock before it
+    // emits SessionStarted, so the session's own events are not affected.
+    if (sessionStartRealtimeMs == 0L) return
+    if (!isCaptured(event.category)) return
     ensureWriterThread()
     eventCounter++
     writerThread?.offer(event)
+  }
+
+  /** True when the configured capture level records an event in [category] now (E1, C5). */
+  private fun isCaptured(category: String): Boolean =
+    CaptureFilter.allows(config?.captureLevel ?: CaptureLevel.FULL, category, afterFirstFrame = firstFrameTimeMs > 0L)
+
+  /** A playback that starts on an attached player after its session ended begins a new session (replay, N5). */
+  private fun reopenSessionIfEnded() {
+    if (sessionStartRealtimeMs == 0L && attachedPlayer != null) beginSession()
   }
 
   /** Converts absolute realtime (ms since boot) to session-relative time (ms since session start). */
@@ -981,6 +1323,15 @@ internal class PlaybackProfilerEngine {
     ((writerThread?.queueDropCount() ?: 0L) - queueDropBaseline)
       .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
+  /** Queue overflow drops during the current session, per category (the same window as [queueDropsThisSession]). */
+  private fun queueDropsByCategoryThisSession(): Map<String, Int> {
+    val now = writerThread?.queueDropCountsByCategory() ?: return emptyMap()
+    return now.mapNotNull { (category, count) ->
+      val delta = count - (queueDropCategoryBaseline[category] ?: 0)
+      if (delta > 0) category to delta else null
+    }.toMap()
+  }
+
   @Synchronized
   fun beginSession() {
     if (!isActive()) return
@@ -990,6 +1341,7 @@ internal class PlaybackProfilerEngine {
     sessionStartEpochMs = System.currentTimeMillis()
     // The writer may outlive a session; count queue drops from here on for this session only.
     queueDropBaseline = ensureWriterThread()?.queueDropCount() ?: 0L
+    queueDropCategoryBaseline = ensureWriterThread()?.queueDropCountsByCategory() ?: emptyMap()
     sessionId = UUID.randomUUID().toString()
     retentionManager?.markOpen(sessionId)
     // Marks made before the session existed (click, then create and attach the player) count.
@@ -1012,6 +1364,16 @@ internal class PlaybackProfilerEngine {
     drmLicenseEndMs = 0L
     chunkCount = 0
     eventCounter = 0
+    // State from the previous session must not carry over (C2): a format seen last session is not a switch,
+    // a chunk load that started last session has no record here, and chunk ids start again at 0.
+    lastFormatIdByTrackType.clear()
+    lastDroppedFramesEventTimeMs = 0L
+    chunkRecords.clear()
+    chunkCounter = 0
+    lastMediaEndMsByTrackType.clear()
+    manifestRefreshState.reset()
+    lastPeriodIndex = -1
+    seenAdTagHashes.clear()
     emit(SessionStartedV3(
       tMs = 0L,
       wallMs = sessionStartEpochMs,
@@ -1019,6 +1381,15 @@ internal class PlaybackProfilerEngine {
       contentKind = ContentKind.UNKNOWN,
       device = "${Build.MANUFACTURER} ${Build.MODEL}",
       sessionId = sessionId,
+    ))
+    emit(SessionConfigV3(
+      tMs = 0L,
+      wallMs = sessionStartEpochMs,
+      thread = Thread.currentThread().name,
+      contentKind = ContentKind.UNKNOWN,
+      attributes = sessionAttributes,
+      captureLevel = config?.captureLevel?.name ?: "FULL",
+      maxEventsPerSession = config?.maxEventsPerSession ?: 10_000,
     ))
     // The probe makes blocking MediaDrm and codec-list calls that can take seconds, so it runs on
     // its own thread. The writer stays free for events and session files. The result is offered
@@ -1034,12 +1405,18 @@ internal class PlaybackProfilerEngine {
             wallMs = System.currentTimeMillis(),
             thread = Thread.currentThread().name,
           )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+          Health.record("engine.probe", e)
           null
         }
         if (capsEvent != null) {
           synchronized(this@PlaybackProfilerEngine) {
-            if (sessionId == probeSessionId) writerThread?.offer(capsEvent)
+            // Same rules as every other event (N4): the same session must still be open, the capture level
+            // must record it, and it is counted like the rest.
+            if (sessionId == probeSessionId && sessionStartRealtimeMs != 0L && isCaptured(capsEvent.category)) {
+              eventCounter++
+              writerThread?.offer(capsEvent)
+            }
           }
         }
       },
@@ -1051,8 +1428,14 @@ internal class PlaybackProfilerEngine {
   @Synchronized
   fun attach(player: ExoPlayer) {
     if (!isActive()) return
-    if (attachedPlayer === player) return
+    if (attachedPlayer === player) {
+      // The same player again: a session starts only if the last one has ended (N5).
+      reopenSessionIfEnded()
+      return
+    }
     if (attachedPlayer != null) {
+      // The previous player must stop feeding this engine, or its events would land in the new session.
+      attachedPlayer?.removeAnalyticsListener(listener)
       endSession()
     }
     attachedPlayer = player
@@ -1086,21 +1469,25 @@ internal class PlaybackProfilerEngine {
 
   private fun endSession() {
     if (sessionStartRealtimeMs == 0L) return
-    val header = buildSessionHeader()
+    // One clock for the end: the marker's tMs is also the session's duration (monotonic, session-relative).
+    val endTms = SystemClock.elapsedRealtime() - sessionStartRealtimeMs
     emit(SessionEndedV3(
-      tMs = SystemClock.elapsedRealtime() - sessionStartRealtimeMs,
+      tMs = endTms,
       wallMs = System.currentTimeMillis(),
       thread = Thread.currentThread().name,
       contentKind = ContentKind.UNKNOWN,
       sessionId = sessionId,
       eventCount = eventCounter,
     ))
+    // Built after SessionEnded is emitted, so the header's eventCount includes the end marker (the marker's
+    // own eventCount field does not). The file holds the same number of events.
+    val header = buildSessionHeader(endTms)
     // File I/O must not run on the player thread; post it to the writer thread.
     writerThread?.onSessionEnded(sessionId, eventCounter, header)
     retentionManager?.markClosed(sessionId)
     // Retention runs after the session file is written: the writer thread runs posted work in order.
     val retention = retentionManager
-    writerThread?.post { try { retention?.enforce() } catch (_: Exception) {} }
+    writerThread?.post { try { retention?.enforce() } catch (e: Exception) { Health.record("engine.retention", e) } }
     sessionStartRealtimeMs = 0L
     sessionStartEpochMs = 0L
     playClickTimeMs = 0L
@@ -1204,8 +1591,9 @@ internal class PlaybackProfilerEngine {
     ))
   }
 
-  @Synchronized
   fun reset() {
+    var oldWriter: WriterThread? = null
+    synchronized(this) {
     if (!isActive()) return
     // Finalise the current session (session end event + sinks) before teardown,
     // otherwise the playback is lost when the writer thread is closed.
@@ -1215,7 +1603,7 @@ internal class PlaybackProfilerEngine {
         endSession()
       } catch (e: Exception) {
         fileErrorCount++
-        Log.w("PlaybackProfiler", "Session finalisation on reset failed: ${e.javaClass.simpleName}")
+        Health.record("engine.endOnReset", e)
       }
     }
     writerInitFailed = false
@@ -1224,7 +1612,7 @@ internal class PlaybackProfilerEngine {
     // important in unit-test environments where no Looper is available.
     attachedPlayer?.removeAnalyticsListener(listener)
     attachedPlayer = null
-    writerThread?.close()
+    oldWriter = writerThread
     writerThread = null
     logcatSink = null
     fileSink = null
@@ -1235,6 +1623,12 @@ internal class PlaybackProfilerEngine {
     sessionStartRealtimeMs = 0L
     sessionStartEpochMs = 0L
     eventCounter = 0
+    manifestRefreshState.reset()
+    lastPeriodIndex = -1
+    seenAdTagHashes.clear()
+    }
+    // Joined outside the engine monitor: a sink that calls back into the engine must not stall reset.
+    oldWriter?.close()
   }
 
   private fun calculateVST(now: Long) {
@@ -1266,18 +1660,21 @@ internal class PlaybackProfilerEngine {
     ))
   }
 
-  private fun buildSessionHeader(): SessionHeader {
+  private fun buildSessionHeader(durationMs: Long): SessionHeader {
       val ctx = context
       val debuggable = ctx?.applicationInfo?.let { it.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 } == true
       val isRedacted = !(config?.captureRawLocal == true && debuggable)
       return SessionHeader(
+        health = Health.snapshot(),
         sessionId = sessionId,
         packageName = context?.packageName ?: "",
         startedAtEpochMs = sessionStartEpochMs,
         exportedAtEpochMs = System.currentTimeMillis(),
-        durationMs = System.currentTimeMillis() - sessionStartEpochMs,
+        durationMs = durationMs,
         eventCount = eventCounter,
         droppedEvents = queueDropsThisSession(),
+        droppedByCategory = queueDropsByCategoryThisSession(),
+        cappedEventsCounted = 0,
         redacted = isRedacted,
         device = DeviceInfo(
           manufacturer = Build.MANUFACTURER,
@@ -1297,3 +1694,17 @@ internal class PlaybackProfilerEngine {
     }
 
   }
+
+/**
+ * True when [url] points at this machine. Only such an endpoint may receive the unredacted URIs:
+ * a loopback address never leaves the device.
+ */
+internal fun isLoopbackUploadUrl(url: String?): Boolean {
+  if (url.isNullOrBlank()) return false
+  return try {
+    val host = java.net.URI(url).host?.trim('[', ']')?.lowercase() ?: return false
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.startsWith("127.")
+  } catch (e: Exception) {
+    false
+  }
+}

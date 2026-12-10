@@ -5,10 +5,13 @@ public enum class CaptureLevel {
     /** Every event. */
     FULL,
 
-    /** Stops recording after the first rendered frame (DRM and network errors still recorded). */
+    /**
+     * Stops recording after the first rendered frame. Session boundaries, playback errors, DRM and network
+     * events are still recorded.
+     */
     STARTUP_ONLY,
 
-    /** Only DRM and network events. */
+    /** Only session boundaries, playback errors, DRM and network events. */
     ERROR,
 }
 
@@ -31,6 +34,18 @@ public data class ProfilerConfig(
     /**
      * Also mirror events to logcat (tag `PlaybackProfiler`) and keep raw, unredacted
      * chunk URIs. Only effective in debuggable builds.
+     *
+     * The unredacted URIs are handed to the public sinks (including [HttpUploadSink]) only when
+     * [uploadUrl] points at this machine, so a token never leaves the device. Without a loopback
+     * upload endpoint the uploaded session stays redacted.
      */
     val captureRawLocal: Boolean = false,
+    /**
+     * HTTP endpoint that receives each completed session as a JSON POST, for example
+     * `https://example.com/api/sessions`. Must start with `http://` or `https://`. When null, nothing
+     * is uploaded. See [HttpUploadSink].
+     */
+    val uploadUrl: String? = null,
+    /** Extra headers for the upload request, for example an authorization token. */
+    val uploadHeaders: Map<String, String> = emptyMap(),
 )

@@ -1,5 +1,6 @@
 package com.exoplayerprofiler.internal.sink
 
+import com.exoplayerprofiler.internal.model.AdTagRequestedV3
 import com.exoplayerprofiler.internal.model.ConfigSnapshot
 import com.exoplayerprofiler.internal.model.DeviceInfo
 import com.exoplayerprofiler.internal.model.DroppedFramesV3
@@ -9,6 +10,7 @@ import com.exoplayerprofiler.internal.model.SessionHeader
 import com.exoplayerprofiler.internal.model.TrackSwitchV3
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -112,5 +114,47 @@ class FileSinkTest {
         val session = readSession().getJSONObject("session")
         assertEquals(1, session.getInt("eventCount"))
         assertEquals(0, session.getInt("droppedEvents"))
+    }
+
+    private fun adTag(t: Long) = AdTagRequestedV3(
+        tMs = t, wallMs = 0L, thread = "main", contentKind = "AD",
+        tagKind = AdTagRequestedV3.KIND_VAST_OR_VMAP,
+        source = AdTagRequestedV3.SOURCE_AD_PERIOD,
+        uriRedacted = "https://ads.example.com/gampad/ads",
+        uriHash = "0123456789ab",
+        uriRaw = "https://ads.example.com/gampad/ads?iu=%2F21775744923&output=vmap",
+        adsId = null,
+    )
+
+    @Test
+    fun `the redacted sink never writes the raw uri and marks the session redacted`() {
+        val sink = FileSink(tmp.root, redacted = true)
+        sink.onEvent(adTag(10))
+        sink.onSessionEnded("abcdef12-0000-0000-0000-000000000000", 1, header.copy(redacted = false))
+
+        val json = readSession()
+        val details = json.getJSONArray("events").getJSONObject(0).getJSONObject("details")
+        assertFalse(details.has("uriRaw"))
+        assertFalse(json.toString().contains("21775744923"))
+        assertTrue(json.getJSONObject("session").getBoolean("redacted"))
+    }
+
+    @Test
+    fun `the raw sink keeps the raw uri and marks the session not redacted`() {
+        val sink = FileSink(tmp.root, redacted = false, journalEnabled = false)
+        sink.onEvent(adTag(10))
+        sink.onSessionEnded("abcdef12-0000-0000-0000-000000000000", 1, header.copy(redacted = false))
+
+        val file = tmp.root.listFiles()!!.single { it.name.endsWith(".raw.json") }
+        val json = JSONObject(file.readText())
+        assertTrue(json.toString().contains("21775744923"))
+        assertFalse(json.getJSONObject("session").getBoolean("redacted"))
+    }
+
+    @Test
+    fun `the raw sink writes no journal so a session is recovered once`() {
+        val sink = FileSink(tmp.root, redacted = false, journalEnabled = false)
+        sink.onEvent(adTag(10))
+        assertTrue(tmp.root.listFiles()!!.none { it.name.endsWith(SessionJournal.SUFFIX) })
     }
 }
