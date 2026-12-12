@@ -379,6 +379,11 @@ internal class PlaybackProfilerEngine {
       // Track chunk for gap analysis
       val loadTaskId = loadEventInfo.loadTaskId
       val mimeType = mediaLoadData.trackFormat?.sampleMimeType ?: ""
+      val codec = mediaLoadData.trackFormat?.sampleMimeType
+      val width = mediaLoadData.trackFormat?.width
+      val height = mediaLoadData.trackFormat?.height
+      val frameRate = mediaLoadData.trackFormat?.frameRate
+      val bitrate = mediaLoadData.trackFormat?.bitrate
       val trackType = when {
         (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) -> 0
         mimeType.contains("video") -> 2

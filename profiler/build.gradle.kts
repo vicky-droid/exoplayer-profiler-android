@@ -67,7 +67,7 @@ publishing {
     publications {
         register<MavenPublication>("release") {
             afterEvaluate { from(components["release"]) }
-            groupId = "com.github.vicky-droid.exoplayer-profiler-android"
+            groupId = "com.exoplayerprofiler"
             artifactId = "profiler"
             version = publicationVersion
             pom {
