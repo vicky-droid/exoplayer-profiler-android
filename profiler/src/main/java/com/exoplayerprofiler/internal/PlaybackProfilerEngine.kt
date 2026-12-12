@@ -127,6 +127,11 @@ internal class PlaybackProfilerEngine {
       val uriRaw: String? = null,
       val httpMethod: String? = null,
       val retryCount: Int = 0,
+      val codec: String? = null,
+      val width: Int? = null,
+      val height: Int? = null,
+      val frameRate: Float? = null,
+      val bitrate: Long? = null,
   )
 
   private var attachedPlayer: ExoPlayer? = null
@@ -508,6 +513,11 @@ internal class PlaybackProfilerEngine {
           redirected = redirect.redirected,
           finalUriRedacted = if (redirect.redirected) redirect.finalUriRedacted else null,
           finalUriHash = if (redirect.redirected) redirect.finalUriHash else null,
+          codec = chunk.codec,
+          width = chunk.width,
+          height = chunk.height,
+          frameRate = chunk.frameRate,
+          bitrate = chunk.bitrate,
         ), now)
         chunkCounter++
       }

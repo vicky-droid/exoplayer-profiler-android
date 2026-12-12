@@ -597,6 +597,11 @@ internal data class ChunkLoadedV3(
     val errorClass: String? = null,
     val httpErrorType: String? = null,
     val wasCanceled: Boolean = false,
+    val codec: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val frameRate: Float? = null,
+    val bitrate: Long? = null,
 ) : SchemaV3Event {
     override val category = "CHUNK"
     override val event = "Loaded"
