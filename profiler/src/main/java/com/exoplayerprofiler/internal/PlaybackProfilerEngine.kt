@@ -104,6 +104,16 @@ internal class PlaybackProfilerEngine {
   private var chunkCounter = 0
   private var lastMediaEndMsByTrackType = mutableMapOf<Int, Long>()
 
+  /**
+   * The format in use for each track type, and the per-chunk media facts resolved from it.
+   *
+   * Media3 does not put a [Format] in [MediaLoadData] for every source: progressive media,
+   * HLS segments and ad media all report a null `trackFormat`, so a chunk cannot be
+   * described from the load event alone. The format that is actually selected (or handed to
+   * the decoder) at the time the chunk is loaded is kept here instead.
+   */
+  private val chunkFormats = ChunkFormatResolver()
+
   private data class ChunkRecordBuilder(
       val dataType: String,
       val trackType: String,
@@ -378,19 +388,19 @@ internal class PlaybackProfilerEngine {
 
       // Track chunk for gap analysis
       val loadTaskId = loadEventInfo.loadTaskId
-      val mimeType = mediaLoadData.trackFormat?.sampleMimeType ?: ""
-      val codec = mediaLoadData.trackFormat?.sampleMimeType
-      val width = mediaLoadData.trackFormat?.width
-      val height = mediaLoadData.trackFormat?.height
-      val frameRate = mediaLoadData.trackFormat?.frameRate
-      val bitrate = mediaLoadData.trackFormat?.bitrate
-      val trackType = when {
-        (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) -> 0
-        mimeType.contains("video") -> 2
-        mimeType.contains("audio") -> 1
-        else -> 0
-      }
-      val trackFormatId = mediaLoadData.trackFormat?.id
+      val kind = currentKind()
+      val chunkFormat = chunkFormats.resolve(mediaLoadData.trackFormat, mediaLoadData.trackType, kind)
+      val facts = ChunkFormatResolver.factsOf(chunkFormat)
+      val mimeType = chunkFormat?.sampleMimeType ?: ""
+      val codec = facts.codec
+      val width = facts.width
+      val height = facts.height
+      val frameRate = facts.frameRate
+      val bitrate = facts.bitrate
+      val trackType = chunkFormats.trackTypeOf(
+        mediaLoadData.dataType, mediaLoadData.trackType, mimeType, chunkFormat?.codecs,
+      )
+      val trackFormatId = mediaLoadData.trackFormat?.id ?: chunkFormat?.id
       val mediaStartMs = mediaLoadData.mediaStartTimeMs
       val mediaEndMs = mediaLoadData.mediaEndTimeMs
       val durationMs = -1L
@@ -425,6 +435,11 @@ internal class PlaybackProfilerEngine {
         gapBeforeMs = gapBeforeMs,
         httpMethod = httpMethod,
         retryCount = retryCount,
+        codec = codec,
+        width = width,
+        height = height,
+        frameRate = frameRate,
+        bitrate = bitrate,
       )
       }
     }
@@ -487,6 +502,21 @@ internal class PlaybackProfilerEngine {
           }
         }
 
+        // The format in use is not always known when the load starts: a chunk can be
+        // requested before the player has reported the format it is playing. When the
+        // record has no facts, the format in use at completion describes the chunk.
+        val facts = if (chunk.codec == null && chunk.width == null && chunk.height == null) {
+          ChunkFormatResolver.factsOf(chunkFormats.resolve(null, chunk.intTrackType, currentKind()))
+        } else {
+          ChunkFormatResolver.MediaFacts(
+            codec = chunk.codec,
+            width = chunk.width,
+            height = chunk.height,
+            frameRate = chunk.frameRate,
+            bitrate = chunk.bitrate,
+          )
+        }
+
         emit(ChunkLoadedV3(
           tMs = sessionTime(now),
           wallMs = System.currentTimeMillis(),
@@ -518,11 +548,11 @@ internal class PlaybackProfilerEngine {
           redirected = redirect.redirected,
           finalUriRedacted = if (redirect.redirected) redirect.finalUriRedacted else null,
           finalUriHash = if (redirect.redirected) redirect.finalUriHash else null,
-          codec = chunk.codec,
-          width = chunk.width,
-          height = chunk.height,
-          frameRate = chunk.frameRate,
-          bitrate = chunk.bitrate,
+          codec = facts.codec,
+          width = facts.width,
+          height = facts.height,
+          frameRate = facts.frameRate,
+          bitrate = facts.bitrate,
         ), now)
         chunkCounter++
       }
@@ -531,6 +561,14 @@ internal class PlaybackProfilerEngine {
 
     override fun onTracksChanged(eventTime: EventTime, tracks: Tracks) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
+      // Remember the selected format per track type. Chunks loaded by sources that do not
+      // carry a Format (progressive, HLS, ads) are described from these.
+      for (group in tracks.groups) {
+        if (!group.isSelected) continue
+        for (i in 0 until group.length) {
+          if (group.isTrackSelected(i)) chunkFormats.remember(currentKind(), group.type, group.getTrackFormat(i))
+        }
+      }
       val trackList = tracks.groups.flatMap { group ->
         (0 until group.length).map { i ->
           val format = group.getTrackFormat(i)
@@ -582,6 +620,9 @@ internal class PlaybackProfilerEngine {
 
     override fun onVideoInputFormatChanged(eventTime: EventTime, format: Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
+      // The decoder input format is the format actually being played, so it is the most
+      // accurate source for the per-chunk media facts.
+      chunkFormats.remember(currentKind(), androidx.media3.common.C.TRACK_TYPE_VIDEO, format)
       emit(VideoInputFormatV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
@@ -619,6 +660,7 @@ internal class PlaybackProfilerEngine {
 
     override fun onAudioInputFormatChanged(eventTime: EventTime, format: Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
+      chunkFormats.remember(currentKind(), androidx.media3.common.C.TRACK_TYPE_AUDIO, format)
       emit(AudioInputFormatV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
@@ -1385,6 +1427,9 @@ internal class PlaybackProfilerEngine {
     lastDroppedFramesEventTimeMs = 0L
     chunkRecords.clear()
     chunkCounter = 0
+    // The formats in use belong to the previous session's playback and must not describe
+    // this session's chunks.
+    chunkFormats.reset()
     lastMediaEndMsByTrackType.clear()
     manifestRefreshState.reset()
     lastPeriodIndex = -1

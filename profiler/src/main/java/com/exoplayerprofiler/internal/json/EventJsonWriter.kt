@@ -454,6 +454,13 @@ internal object EventJsonWriter {
                 sb.append("\"errorClass\":").append(esc(event.errorClass)).append(",")
                 sb.append("\"httpErrorType\":").append(esc(event.httpErrorType)).append(",")
                 sb.append("\"wasCanceled\":").append(event.wasCanceled)
+                // Per-chunk media facts: the codec, resolution, frame rate and bitrate of the
+                // format the chunk belongs to. Null when the format was not known yet.
+                sb.append(",\"codec\":").append(esc(event.codec)).append(",")
+                sb.append("\"width\":").append(event.width).append(",")
+                sb.append("\"height\":").append(event.height).append(",")
+                sb.append("\"frameRate\":").append(event.frameRate).append(",")
+                sb.append("\"bitrate\":").append(event.bitrate)
                 if (includeRaw && event.uriRaw != null) {
                     sb.append(",\"uriRaw\":").append(esc(event.uriRaw))
                 }
