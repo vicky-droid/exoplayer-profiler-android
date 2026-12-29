@@ -1,4 +1,6 @@
 pluginManagement {
+    // The Gradle plugin is its own build so this repository's demo can apply it from source.
+    includeBuild("gradle-plugin")
     repositories {
         google()
         mavenCentral()

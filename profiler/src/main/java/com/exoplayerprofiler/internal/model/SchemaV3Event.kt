@@ -217,7 +217,14 @@ internal data class DrmKeysLoadedV3(
     override val event = "KeysLoaded"
 }
 
-/** VST summary. */
+/**
+ * VST summary.
+ *
+ * When a pre-roll plays on an external ad player outside the attached ExoPlayer
+ * (`vstFirstFrameSource == "preroll_ad_started"`), ad manifest/init/chunk loads are not observed on
+ * the attached player; [adLoadsObserved] is `false` and the unmeasured breakdown values are `null`
+ * rather than misleading `0`s.
+ */
 internal data class VstTotalV3(
     override val tMs: Long,
     override val wallMs: Long,
@@ -225,12 +232,19 @@ internal data class VstTotalV3(
     override val contentKind: String = ContentKind.UNKNOWN,
     val vstMs: Long,
     val authMs: Long,
-    val manifestMs: Long,
+    val manifestMs: Long?,
     val drmMs: Long,
-    val firstChunkMs: Long,
-    val initChunksMs: Long,
-    val chunksDownloadedBeforeFirstFrame: Int,
+    val firstChunkMs: Long?,
+    val initChunksMs: Long?,
+    val chunksDownloadedBeforeFirstFrame: Int?,
+    /** Content media chunks loaded after the VST end, up to when the event was written. */
     val chunksToPlay: Int,
+    val vstFirstFrameSource: String = "content_first_frame",
+    val prerollDurationMs: Long = 0L,
+    val adToContentDelayMs: Long = 0L,
+    val prerollChunks: Int? = 0,
+    val contentChunks: Int? = 0,
+    val adLoadsObserved: Boolean? = null,
 ) : SchemaV3Event {
     override val category = "VST"
     override val event = "total"

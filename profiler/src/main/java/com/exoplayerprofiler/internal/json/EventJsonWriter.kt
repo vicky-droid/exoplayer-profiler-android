@@ -305,12 +305,18 @@ internal object EventJsonWriter {
                 sb.append("{")
                 sb.append("\"vstMs\":").append(event.vstMs).append(",")
                 sb.append("\"authMs\":").append(event.authMs).append(",")
-                sb.append("\"manifestMs\":").append(event.manifestMs).append(",")
+                sb.append("\"manifestMs\":").append(event.manifestMs ?: "null").append(",")
                 sb.append("\"drmMs\":").append(event.drmMs).append(",")
-                sb.append("\"firstChunkMs\":").append(event.firstChunkMs).append(",")
-                sb.append("\"initChunksMs\":").append(event.initChunksMs).append(",")
-                sb.append("\"chunksDownloadedBeforeFirstFrame\":").append(event.chunksDownloadedBeforeFirstFrame).append(",")
-                sb.append("\"chunksToPlay\":").append(event.chunksToPlay)
+                sb.append("\"firstChunkMs\":").append(event.firstChunkMs ?: "null").append(",")
+                sb.append("\"initChunksMs\":").append(event.initChunksMs ?: "null").append(",")
+                sb.append("\"chunksDownloadedBeforeFirstFrame\":").append(event.chunksDownloadedBeforeFirstFrame ?: "null").append(",")
+                sb.append("\"chunksToPlay\":").append(event.chunksToPlay).append(",")
+                sb.append("\"vstFirstFrameSource\":").append(esc(event.vstFirstFrameSource)).append(",")
+                sb.append("\"prerollDurationMs\":").append(event.prerollDurationMs).append(",")
+                sb.append("\"adToContentDelayMs\":").append(event.adToContentDelayMs).append(",")
+                sb.append("\"prerollChunks\":").append(event.prerollChunks ?: "null").append(",")
+                sb.append("\"contentChunks\":").append(event.contentChunks ?: "null")
+                event.adLoadsObserved?.let { sb.append(",\"adLoadsObserved\":").append(it) }
                 sb.append("}")
             }
             is CustomEventV3 -> {

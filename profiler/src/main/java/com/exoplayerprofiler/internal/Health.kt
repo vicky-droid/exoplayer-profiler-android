@@ -22,7 +22,7 @@ internal object Health {
     private val loggedSites = HashSet<String>()
 
     /** Records one swallowed [error] raised at [site]. */
-    fun record(site: String, error: Exception, kind: Kind = Kind.OTHER) {
+    fun record(site: String, error: Throwable, kind: Kind = Kind.OTHER) {
         synchronized(lock) {
             swallowed++
             when (kind) {

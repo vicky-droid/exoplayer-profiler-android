@@ -27,15 +27,71 @@ dependencyResolutionManagement {
 ```
 
 Then add the `profiler` module to the consumer app's `build.gradle.kts`. The dependency version
-must match a Git tag in this repository (for example, `v0.1.0`):
+must match a Git tag in this repository (for example, `v0.2.0`):
 
 ```kotlin
 dependencies {
-    implementation("com.github.vicky-droid.exoplayer-profiler-android:profiler:v0.1.0")
+    implementation("com.github.vicky-droid.exoplayer-profiler-android:profiler:v0.2.0")
 }
 ```
 
 JitPack builds the tagged source on the first request. See the [JitPack build page](https://jitpack.io/#vicky-droid/exoplayer-profiler-android).
+
+## Zero app code: the Gradle plugin
+
+For debug builds the `com.exoplayerprofiler` plugin installs and attaches the profiler at build time, with
+no app code. The app applies the plugin; the plugin adds the library (debuggable and opted-in variants only)
+at its own version.
+
+```kotlin
+// app/build.gradle.kts
+plugins {
+    id("com.android.application")
+    id("com.exoplayerprofiler") version "<tag>"
+}
+
+exoPlayerProfiler {                       // every line optional
+    excludeCallers.add("com.acme.player.Thumbnails")   // class, package.* or Class#method: players the profiler skips
+    redaction.set(Redaction.RAW)          // default REDACTED; RAW is honoured in debuggable builds only
+    enabledBuildTypes.add("staging")      // opt a non-debuggable build type in; release stays untouched
+}
+```
+
+One-time `settings.gradle.kts` snippet when the plugin comes from JitPack (it has no plugin-portal marker):
+
+```kotlin
+pluginManagement {
+    repositories {
+        maven { url = uri("https://jitpack.io") }
+        google(); mavenCentral(); gradlePluginPortal()
+    }
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "com.exoplayerprofiler") {
+                useModule("com.github.vicky-droid.exoplayer-profiler-android:gradle-plugin:${requested.version}")
+            }
+        }
+    }
+}
+```
+
+On JitPack the library coordinate differs from the default, so also set
+`exoPlayerProfiler { libraryNotation.set("com.github.vicky-droid.exoplayer-profiler-android:profiler:<tag>") }`.
+From a local checkout use `pluginManagement { includeBuild("<path>/gradle-plugin") }` instead (the JitPack
+route is not verified yet).
+
+Limits: only players built with `ExoPlayer.Builder.build()` in code that is part of the build are seen
+(not dynamic features, prebuilt binaries or reflection; players that `DefaultPreloadManager` builds are seen, because Media3 itself calls `ExoPlayer.Builder.build()` there, but `excludeCallers` cannot tell their caller apart); IMA registrations made
+before the first `ExoPlayer.Builder` is constructed are not observed, and neither are ad events that
+arrive before the first player is built.
+
+Which player is profiled: the first one built, so that startup is recorded. Another player takes over when it
+wants to play (playing, or prepared with `playWhenReady`) and the profiled one does not; its events are
+recorded from then on, in a new session. A thumbnail player built first leaves a short session of its own.
+
+Ad listeners: every listener passed to a woven IMA registration is wrapped, including ones that third-party
+libraries in the app add (for example an analytics or player SDK around IMA). Their events are recorded too.
+The wrapper calls the original listener first, and each event instance is recorded once.
 
 ## Usage
 
@@ -54,6 +110,7 @@ ExoPlayerProfiler.beginSession()          // ends the running session (file writ
 ExoPlayerProfiler.addSink(mySink)         // ProfilerSink: onEvent(json), onSessionEnded(id, json); writer thread
 ExoPlayerProfiler.removeSink(mySink)
 ExoPlayerProfiler.detach()                // before player.release()
+ExoPlayerProfiler.setEnabled(false)       // runtime on/off switch; keeps the installed (or plugin) configuration
 ```
 
 ## Output
@@ -76,10 +133,12 @@ Old sessions are removed by `ProfilerConfig.retentionSessions` and `retentionByt
 See `ProfilerConfig`. The defaults are safe for production. Raw chunk URIs and logcat mirroring
 are only enabled with `captureRawLocal = true` in a debuggable build.
 
+`liveUrl` (plugin: `liveUrl = "ws://localhost:9090/ingest"`) streams each session to the local
+bridge while it is recorded. It is `ws://` only, uses no extra dependency, and drops events
+(counted, never thrown) when the bridge is unreachable. The file and upload output are unaffected.
+
 ## Not included (compared with the Quickplay SDK profiler)
 
-- Live streaming to a desktop viewer over WebSocket, and HTTP upload. Both need a network
-  client; the file output is the supported path for now.
 - SDK-only report calls: startup observations, common reporting data. (Play click, auth timing and
   playback request are available as `markPlayClick`, `markAuthStart`/`markAuthEnd`, `markPlaybackRequest`.)
 

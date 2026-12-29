@@ -48,4 +48,10 @@ public data class ProfilerConfig(
     val uploadUrl: String? = null,
     /** Extra headers for the upload request, for example an authorization token. */
     val uploadHeaders: Map<String, String> = emptyMap(),
+    /**
+     * WebSocket endpoint that receives each session as it is recorded, for example
+     * `ws://localhost:9090/ingest` for the local bridge. Must start with `ws://` (no TLS). When null,
+     * nothing is streamed. Connection failures drop live events and never affect the file or upload.
+     */
+    val liveUrl: String? = null,
 )

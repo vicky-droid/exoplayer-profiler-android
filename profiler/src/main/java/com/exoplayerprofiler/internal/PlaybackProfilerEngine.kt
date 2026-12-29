@@ -42,7 +42,15 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 @UnstableApi
 @Suppress("unused", "Deprecation", "UnnecessaryParentheses")
-internal class PlaybackProfilerEngine {
+internal class PlaybackProfilerEngine(
+    /** Monotonic clock. Replaced only by unit tests, where SystemClock is a stub. */
+    private val clock: () -> Long = { SystemClock.elapsedRealtime() },
+    /** Lets the ads layer forget a running break when the engine drops it. Must not block. */
+    private val onAdStateReset: () -> Unit = {},
+) {
+
+  /** Sees every event that is about to be written. For tests only. */
+  @Volatile internal var eventTap: ((SchemaV3Event) -> Unit)? = null
 
   private var config: ProfilerConfig? = null
   private var context: Context? = null
@@ -83,16 +91,39 @@ internal class PlaybackProfilerEngine {
   private var playClickTimeMs = 0L
   private var authStartMs = 0L
   private var authEndMs = 0L
+  /** First time the player of this session started buffering (prepare); 0 until then. */
+  private var prepareTimeMs = 0L
   private var firstFrameTimeMs = 0L
-  private var manifestLoadStartMs = 0L
-  private var manifestLoadEndMs = 0L
-  private var initSegmentStartMs = 0L
-  private var initSegmentEndMs = 0L
-  private var firstSegmentStartMs = 0L
-  private var firstSegmentEndMs = 0L
+  /** First manifest, init segment and media segment load of the content and of the pre-roll ad. */
+  private class LoadTimings {
+    var manifestStartMs = 0L
+    var manifestEndMs = 0L
+    var initStartMs = 0L
+    var initEndMs = 0L
+    var segmentStartMs = 0L
+    var segmentEndMs = 0L
+  }
+
+  private var contentTimings = LoadTimings()
+  private var adTimings = LoadTimings()
+
+  /** Startup (VST) state, separate from [firstFrameTimeMs]. Times are realtime ms; 0 means "not yet". */
+  private var vstEmitted = false
+  private var adsSeen = false
+  private var adPeriodsSeen = false
+  private var adBreakStartMs = 0L
+  private var prerollSeen = false
+  private var prerollStartMs = 0L
+  private var prerollAdStartedMs = 0L
+  private var prerollEndMs = 0L
+  private var prerollFrameMs = 0L
+  /** A pre-roll ad started and its break ended: a later ad frame is not the first thing the viewer saw. */
+  private var firstPrerollOver = false
+  private var contentFrameMs = 0L
+  private val startupChunks = ArrayList<StartupChunk>()
+  private val adLoadTasks = HashSet<Long>()
   private var drmLicenseStartMs = 0L
   private var drmLicenseEndMs = 0L
-  private var chunkCount = 0
   private var eventCounter = 0
 
   /** Track switch tracking: last format id per track type (2=video, 1=audio, 3=text). */
@@ -154,7 +185,105 @@ internal class PlaybackProfilerEngine {
 
   @Synchronized
   fun setAdBreakActive(active: Boolean) {
+    val wasActive = adBreakActive
     adBreakActive = active
+    if (active && !wasActive) {
+      adBreakStartMs = clock()
+      adsSeen = true
+    }
+    if (!active && wasActive) {
+      if (prerollSeen && prerollEndMs == 0L) prerollEndMs = clock()
+      if (prerollAdStartedMs > 0L) firstPrerollOver = true
+      // Content that rendered during the break and is already playing gets no further callback.
+      if (attachedPlayer?.isPlaying == true) releaseHeldContent(clock())
+    }
+  }
+
+  /**
+   * The running ad break is a pre-roll. [adStarted] is true for IMA's STARTED event. Ignored once VST
+   * was reported: IMA also gives a time offset of 0 to a single ad that belongs to no pod.
+   */
+  @Synchronized
+  fun markPreroll(adStarted: Boolean) {
+    if (!isActive() || vstEmitted || contentFrameMs > 0L) return
+    adsSeen = true
+    notePreroll(clock())
+    // A second ads manager can reopen the break before content renders its first frame.
+    prerollEndMs = 0L
+    if (adStarted && prerollAdStartedMs == 0L) prerollAdStartedMs = clock()
+  }
+
+  /** True until content renders its first frame or VST has been reported. */
+  @Synchronized
+  fun isBeforeContentStart(): Boolean = !vstEmitted && contentFrameMs == 0L
+
+  /** True while the startup of a session with ads is still being measured. */
+  fun isMeasuringAdStartup(): Boolean = adsSeen && !vstEmitted
+
+  private fun notePreroll(now: Long) {
+    if (prerollSeen) return
+    prerollSeen = true
+    prerollStartMs = if (adBreakActive && adBreakStartMs > 0L) adBreakStartMs else now
+  }
+
+  private fun isPrerollActive(): Boolean = prerollSeen && adBreakActive && prerollEndMs == 0L
+
+  private fun isStartupAdMedia(eventTime: AnalyticsListener.EventTime): Boolean {
+    val isAdPeriod = eventTime.mediaPeriodId?.isAd == true
+    if (isAdPeriod) adPeriodsSeen = true
+    return isPrerollMedia(isAdPeriod, adPeriodsSeen, isPrerollActive(), attachedPlayer?.playWhenReady == true)
+  }
+
+  private fun onStartupFrame(eventTime: AnalyticsListener.EventTime, now: Long) {
+    val playWhenReady = attachedPlayer?.playWhenReady == true
+    if (isStartupAdMedia(eventTime)) {
+      // With ads around, a paused player renders an ad period behind the ad another player is showing.
+      // Once any content frame has rendered, a later ad period cannot become the pre-roll.
+      if (contentFrameMs == 0L && !firstPrerollOver && (playWhenReady || !adsSeen)) {
+        notePreroll(now)
+        if (prerollFrameMs == 0L) prerollFrameMs = now
+      }
+      return
+    }
+    if (contentFrameMs == 0L) {
+      contentFrameMs = now
+      // With ads around, a frame rendered by a paused player or inside a break is not on screen yet:
+      // a pre-roll may still come first. Report when the content starts playing.
+      if (!adBreakActive && (playWhenReady || !adsSeen)) emitVst(now, now)
+    } else if (!adBreakActive && playWhenReady) {
+      emitVst(now, now)
+    }
+  }
+
+  private fun releaseHeldContent(now: Long) {
+    if (!vstEmitted && contentFrameMs > 0L) emitVst(now, now)
+  }
+
+  private fun resetStartupState() {
+    // A session that begins inside a pre-roll (a playback request after IMA paused content) keeps it.
+    val keepPreroll = adBreakActive && prerollSeen && !vstEmitted
+    val now = sessionStartRealtimeMs
+    vstEmitted = false
+    adsSeen = adBreakActive
+    adPeriodsSeen = false
+    adBreakStartMs = if (adBreakActive) now else 0L
+    prerollSeen = keepPreroll
+    prerollStartMs = if (keepPreroll) now else 0L
+    prerollAdStartedMs = if (keepPreroll && prerollAdStartedMs > 0L) now else 0L
+    prerollEndMs = 0L
+    prerollFrameMs = 0L
+    firstPrerollOver = false
+    contentFrameMs = 0L
+    contentTimings = LoadTimings()
+    adTimings = LoadTimings()
+    startupChunks.clear()
+    adLoadTasks.clear()
+  }
+
+  /** A break left open by a switched or released player must not tag the next player's events as ad. */
+  private fun clearAdBreak() {
+    adBreakActive = false
+    onAdStateReset()
   }
 
   /**
@@ -187,8 +316,8 @@ internal class PlaybackProfilerEngine {
     val candidate = LoadEventMapper.extractAdTagCandidate(
       isEmptyTimeline = false,
       isPlaceholder = adWindow.isPlaceholder,
-      adTagUri = adsConfig?.adTagUri?.toString(),
-      adsId = adsConfig?.adsId?.toString(),
+      adTagUri = adsConfig.adTagUri.toString(),
+      adsId = adsConfig.adsId?.toString(),
     ) ?: return
     emitAdTagRequestedIfNew(
       rawUri = candidate.rawUri,
@@ -334,31 +463,36 @@ internal class PlaybackProfilerEngine {
     override fun onRenderedFirstFrame(eventTime: EventTime, output: Any, presentationTimeUs: Long) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
       val firstOfSession = firstFrameTimeMs == 0L
-      if (!firstOfSession && !awaitingFrameAfterSeek) return
-      if (firstOfSession) firstFrameTimeMs = now
-      awaitingFrameAfterSeek = false
-      emit(RenderedFirstFrameV3(
-        tMs = sessionTime(now),
-        wallMs = System.currentTimeMillis(),
-        thread = Thread.currentThread().name,
-        contentKind = currentKind(),
-        presentationTimeUs = presentationTimeUs,
-        isFirstOfSession = firstOfSession,
-      ), now)
-      if (firstOfSession) calculateVST(now)
+      if (firstOfSession || awaitingFrameAfterSeek) {
+        if (firstOfSession) firstFrameTimeMs = now
+        awaitingFrameAfterSeek = false
+        emit(RenderedFirstFrameV3(
+          tMs = sessionTime(now),
+          wallMs = System.currentTimeMillis(),
+          thread = Thread.currentThread().name,
+          contentKind = currentKind(),
+          presentationTimeUs = presentationTimeUs,
+          isFirstOfSession = firstOfSession,
+        ), now)
+      }
+      if (!vstEmitted && sessionStartRealtimeMs != 0L) onStartupFrame(eventTime, now)
       }
     }
 
     override fun onLoadStarted(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData, retryCount: Int) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) {
-        if (manifestLoadStartMs == 0L) manifestLoadStartMs = now
-      }
-      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA) {
-        if (firstSegmentStartMs == 0L) firstSegmentStartMs = now
-      }
-      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION) {
-        if (initSegmentStartMs == 0L) initSegmentStartMs = now
+      if (!vstEmitted) {
+        val ad = isStartupAdMedia(eventTime)
+        if (ad) adLoadTasks.add(loadEventInfo.loadTaskId)
+        val timings = if (ad) adTimings else contentTimings
+        when (mediaLoadData.dataType) {
+          androidx.media3.common.C.DATA_TYPE_MANIFEST ->
+            if (timings.manifestStartMs == 0L) timings.manifestStartMs = now
+          androidx.media3.common.C.DATA_TYPE_MEDIA ->
+            if (timings.segmentStartMs == 0L) timings.segmentStartMs = now
+          androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION ->
+            if (timings.initStartMs == 0L) timings.initStartMs = now
+        }
       }
       val isDrm = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
       val dataTypeStr = LoadEventMapper.mapDataType(mediaLoadData.dataType)
@@ -446,16 +580,22 @@ internal class PlaybackProfilerEngine {
 
     override fun onLoadCompleted(eventTime: EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
-      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MANIFEST) {
-        if (manifestLoadEndMs == 0L) manifestLoadEndMs = now
-      }
-      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA) {
-        chunkCount++
-        if (firstSegmentEndMs == 0L) firstSegmentEndMs = now
-      }
-      if (mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION) {
-        chunkCount++
-        if (initSegmentEndMs == 0L) initSegmentEndMs = now
+      if (!vstEmitted) {
+        // Classified as it was when the load started.
+        val ad = adLoadTasks.remove(loadEventInfo.loadTaskId)
+        val timings = if (ad) adTimings else contentTimings
+        when (mediaLoadData.dataType) {
+          androidx.media3.common.C.DATA_TYPE_MANIFEST ->
+            if (timings.manifestEndMs == 0L) timings.manifestEndMs = now
+          androidx.media3.common.C.DATA_TYPE_MEDIA -> {
+            startupChunks.add(StartupChunk(now, ad, media = true))
+            if (timings.segmentEndMs == 0L) timings.segmentEndMs = now
+          }
+          androidx.media3.common.C.DATA_TYPE_MEDIA_INITIALIZATION -> {
+            startupChunks.add(StartupChunk(now, ad, media = false))
+            if (timings.initEndMs == 0L) timings.initEndMs = now
+          }
+        }
       }
       val isDrm = mediaLoadData.dataType == androidx.media3.common.C.DATA_TYPE_DRM
       val dataTypeStr = LoadEventMapper.mapDataType(mediaLoadData.dataType)
@@ -707,6 +847,7 @@ internal class PlaybackProfilerEngine {
       // Playback starting again on the attached player after its session ended is a replay: it gets a new session.
       // Media3 Player.STATE_BUFFERING == 2, STATE_READY == 3.
       if (playbackState == 2 || playbackState == 3) reopenSessionIfEnded()
+      if (playbackState == 2 && prepareTimeMs == 0L && firstFrameTimeMs == 0L) prepareTimeMs = now
       emit(PlaybackStateChangedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
@@ -728,6 +869,7 @@ internal class PlaybackProfilerEngine {
 
     override fun onIsPlayingChanged(eventTime: EventTime, isPlaying: Boolean) { synchronized(this@PlaybackProfilerEngine) {
       val now = eventTime.realtimeMs
+      if (isPlaying && !adBreakActive && sessionStartRealtimeMs != 0L) releaseHeldContent(now)
       emit(IsPlayingChangedV3(
         tMs = sessionTime(now),
         wallMs = System.currentTimeMillis(),
@@ -1161,6 +1303,7 @@ internal class PlaybackProfilerEngine {
         Health.record("engine.endOnRelease", e)
       }
       attachedPlayer = null
+      clearAdBreak()
       }
     }
 
@@ -1268,12 +1411,13 @@ internal class PlaybackProfilerEngine {
 
   /**
    * True when the unredacted URIs may be delivered to the public sinks: a debuggable build, raw
-   * capture asked for, and an upload endpoint on this machine. Anything else stays redacted, so a
-   * token never reaches a remote endpoint.
+   * capture asked for, and every configured endpoint (upload and live) on this machine. Anything else
+   * stays redacted, so a token never reaches a remote endpoint.
    */
   private fun rawCaptureToLocalUploadEnabled(debuggable: Boolean): Boolean {
     if (!debuggable || config?.captureRawLocal != true) return false
-    return isLoopbackUploadUrl(config?.uploadUrl)
+    val live = config?.liveUrl
+    return isLoopbackUploadUrl(config?.uploadUrl) && (live == null || isLoopbackUploadUrl(live))
   }
 
   private fun ensureWriterThread(): WriterThread? {
@@ -1346,16 +1490,33 @@ internal class PlaybackProfilerEngine {
 
   private var fileErrorCount = 0
 
-  private fun isActive(): Boolean = config?.enabled == true
+  /** The runtime switch ([setEnabled]). Kept apart from [config], so switching never changes it. */
+  @Volatile private var switchedOn = true
+
+  private fun isActive(): Boolean = switchedOn && config?.enabled == true
+
+  /** True when a configuration with `enabled = true` was installed and recording is not switched off. */
+  fun isEnabled(): Boolean = isActive()
+
+  /** True when a configuration with `enabled = true` was installed, whether or not it is switched off now. */
+  fun isConfigured(): Boolean = config?.enabled == true
+
+  /** Switches recording off (the running session is finalised first) or back on. */
+  @Synchronized
+  fun setEnabled(enabled: Boolean) {
+    if (!enabled) detach()
+    switchedOn = enabled
+  }
 
   /** Offer a typed event to the writer thread. No JSON serialisation or I/O happens here. */
-  private fun emit(event: SchemaV3Event, realtimeMs: Long = SystemClock.elapsedRealtime()) {
+  private fun emit(event: SchemaV3Event, realtimeMs: Long = clock()) {
     if (!isActive()) return
     // No open session (before the first attach, or after STATE_ENDED): the event has no session clock, so it
     // is dropped rather than written into the next session's file (C3). beginSession sets the clock before it
     // emits SessionStarted, so the session's own events are not affected.
     if (sessionStartRealtimeMs == 0L) return
     if (!isCaptured(event.category)) return
+    eventTap?.invoke(event)
     ensureWriterThread()
     eventCounter++
     writerThread?.offer(event)
@@ -1394,7 +1555,7 @@ internal class PlaybackProfilerEngine {
     if (!isActive()) return
     // Finalise and export the previous session (writes its file) before clearing state (E10).
     if (sessionStartRealtimeMs > 0L) endSession()
-    sessionStartRealtimeMs = SystemClock.elapsedRealtime()
+    sessionStartRealtimeMs = clock()
     sessionStartEpochMs = System.currentTimeMillis()
     // The writer may outlive a session; count queue drops from here on for this session only.
     queueDropBaseline = ensureWriterThread()?.queueDropCount() ?: 0L
@@ -1410,16 +1571,11 @@ internal class PlaybackProfilerEngine {
     pendingAuthEndMs = 0L
     sessionAttributes = synchronized(attributes) { LinkedHashMap(attributes) }
     firstFrameTimeMs = 0L
+    prepareTimeMs = 0L
     awaitingFrameAfterSeek = false
-    manifestLoadStartMs = 0L
-    manifestLoadEndMs = 0L
-    initSegmentStartMs = 0L
-    initSegmentEndMs = 0L
-    firstSegmentStartMs = 0L
-    firstSegmentEndMs = 0L
+    resetStartupState()
     drmLicenseStartMs = 0L
     drmLicenseEndMs = 0L
-    chunkCount = 0
     eventCounter = 0
     // State from the previous session must not carry over (C2): a format seen last session is not a switch,
     // a chunk load that started last session has no record here, and chunk ids start again at 0.
@@ -1455,7 +1611,7 @@ internal class PlaybackProfilerEngine {
     // its own thread. The writer stays free for events and session files. The result is offered
     // only if the same session is still running when the probe finishes.
     val probeSessionId = sessionId
-    val probeTMs = sessionTime(SystemClock.elapsedRealtime())
+    val probeTMs = sessionTime(clock())
     val probe = capabilityProbe
     Thread(
       Runnable {
@@ -1484,6 +1640,10 @@ internal class PlaybackProfilerEngine {
     ).apply { isDaemon = true }.start()
   }
 
+  /** The player being profiled, or null before the first attach, after [detach] and after its release. */
+  @Synchronized
+  fun currentPlayer(): ExoPlayer? = attachedPlayer
+
   @OptIn(UnstableApi::class)
   @Synchronized
   fun attach(player: ExoPlayer) {
@@ -1497,6 +1657,7 @@ internal class PlaybackProfilerEngine {
       // The previous player must stop feeding this engine, or its events would land in the new session.
       attachedPlayer?.removeAnalyticsListener(listener)
       endSession()
+      clearAdBreak()
     }
     attachedPlayer = player
     player.addAnalyticsListener(listener)
@@ -1510,7 +1671,7 @@ internal class PlaybackProfilerEngine {
       Redactor.hashContentId(rawMediaId)
     }
     emit(SessionAttachedV3(
-      tMs = SystemClock.elapsedRealtime() - sessionStartRealtimeMs,
+      tMs = clock() - sessionStartRealtimeMs,
       wallMs = System.currentTimeMillis(),
       thread = Thread.currentThread().name,
       contentKind = ContentKind.UNKNOWN,
@@ -1523,14 +1684,16 @@ internal class PlaybackProfilerEngine {
     if (!isActive()) return
     attachedPlayer?.removeAnalyticsListener(listener)
     attachedPlayer = null
-    adBreakActive = false
+    clearAdBreak()
     endSession()
   }
 
   private fun endSession() {
     if (sessionStartRealtimeMs == 0L) return
+    // A startup still waiting for the content is reported with what happened.
+    if (!vstEmitted) emitVst(0L, clock())
     // One clock for the end: the marker's tMs is also the session's duration (monotonic, session-relative).
-    val endTms = SystemClock.elapsedRealtime() - sessionStartRealtimeMs
+    val endTms = clock() - sessionStartRealtimeMs
     emit(SessionEndedV3(
       tMs = endTms,
       wallMs = System.currentTimeMillis(),
@@ -1566,7 +1729,7 @@ internal class PlaybackProfilerEngine {
   @Synchronized
   fun reportPlayClick() {
     if (!isActive()) return
-    val now = SystemClock.elapsedRealtime()
+    val now = clock()
     if (sessionStartRealtimeMs == 0L) { pendingPlayClickMs = now; return }
     playClickTimeMs = now
     emit(PlaybackClickV3(
@@ -1580,7 +1743,7 @@ internal class PlaybackProfilerEngine {
   @Synchronized
   fun reportAuthStart() {
     if (!isActive()) return
-    val now = SystemClock.elapsedRealtime()
+    val now = clock()
     if (sessionStartRealtimeMs == 0L) { pendingAuthStartMs = now; return }
     authStartMs = now
     emit(StartupObservationV3(
@@ -1595,7 +1758,7 @@ internal class PlaybackProfilerEngine {
   @Synchronized
   fun reportAuthEnd(durationMs: Long) {
     if (!isActive()) return
-    val now = SystemClock.elapsedRealtime()
+    val now = clock()
     if (sessionStartRealtimeMs == 0L) { pendingAuthEndMs = now; return }
     authEndMs = now
     emit(StartupObservationV3(
@@ -1617,7 +1780,7 @@ internal class PlaybackProfilerEngine {
       else "$k=${Redactor.redactCustomEventValue(k, v)}"
     }?.joinToString(",") ?: ""
     emit(StartupObservationV3(
-      tMs = SystemClock.elapsedRealtime() - sessionStartRealtimeMs,
+      tMs = clock() - sessionStartRealtimeMs,
       wallMs = System.currentTimeMillis(),
       thread = Thread.currentThread().name,
       contentKind = ContentKind.UNKNOWN,
@@ -1642,7 +1805,7 @@ internal class PlaybackProfilerEngine {
       obj
     }
     emit(CustomEventV3(
-      tMs = SystemClock.elapsedRealtime() - sessionStartRealtimeMs,
+      tMs = clock() - sessionStartRealtimeMs,
       wallMs = System.currentTimeMillis(),
       thread = Thread.currentThread().name,
       contentKind = ContentKind.UNKNOWN,
@@ -1672,6 +1835,7 @@ internal class PlaybackProfilerEngine {
     // important in unit-test environments where no Looper is available.
     attachedPlayer?.removeAnalyticsListener(listener)
     attachedPlayer = null
+    clearAdBreak()
     oldWriter = writerThread
     writerThread = null
     logcatSink = null
@@ -1691,19 +1855,52 @@ internal class PlaybackProfilerEngine {
     oldWriter?.close()
   }
 
-  private fun calculateVST(now: Long) {
-    if (firstFrameTimeMs == 0L) return
-    val vstMs = if (playClickTimeMs > 0L) firstFrameTimeMs - playClickTimeMs else firstFrameTimeMs - sessionStartRealtimeMs
-    val authMs = if ((authStartMs > 0) && (authEndMs > 0)) authEndMs - authStartMs else 0L
-    val manifestMs = if ((manifestLoadStartMs > 0) && (manifestLoadEndMs > 0)) manifestLoadEndMs - manifestLoadStartMs else 0L
-    val drmMs = if ((drmLicenseStartMs > 0) && (drmLicenseEndMs > 0)) drmLicenseEndMs - drmLicenseStartMs else 0L
-    val firstChunkMs = when {
-      firstSegmentStartMs == 0L -> 0L
-      firstSegmentEndMs > 0L && firstSegmentEndMs <= firstFrameTimeMs ->
-        firstSegmentEndMs - firstSegmentStartMs
-      else -> if (firstFrameTimeMs > firstSegmentStartMs) firstFrameTimeMs - firstSegmentStartMs else 0L
+  /** Reports VST once. [contentStartMs] is 0 when the session ends before the content is on screen. */
+  private fun emitVst(contentStartMs: Long, now: Long) {
+    val end = selectVstFirstFrame(prerollFrameMs, prerollAdStartedMs, contentFrameMs) ?: return
+    vstEmitted = true
+    val preroll = end.source != VST_SOURCE_CONTENT_FRAME
+    // A player is attached when it is built, so without a play click the start is prepare, not the session start.
+    val startMs = when {
+      playClickTimeMs > 0L -> playClickTimeMs
+      prepareTimeMs > 0L -> prepareTimeMs
+      else -> sessionStartRealtimeMs
     }
-    val initChunksMs = if ((initSegmentStartMs > 0) && (initSegmentEndMs > 0)) initSegmentEndMs - initSegmentStartMs else 0L
+    // A pre-roll ad can start before the content player is prepared.
+    val vstMs = end.timeMs - (if (startMs > end.timeMs) sessionStartRealtimeMs else startMs)
+    val authMs = if ((authStartMs > 0) && (authEndMs > 0)) authEndMs - authStartMs else 0L
+    val drmMs = if ((drmLicenseStartMs > 0) && (drmLicenseEndMs > 0)) drmLicenseEndMs - drmLicenseStartMs else 0L
+    // The loads of whatever VST ends at. An ad played by another player has none observed here.
+    val t = if (preroll) adTimings else contentTimings
+    val chunks = splitStartupChunks(startupChunks, end.timeMs, if (contentStartMs > 0L) contentStartMs else now)
+    val adLoadsObserved = !preroll ||
+      end.source == VST_SOURCE_PREROLL_FRAME ||
+      t.manifestStartMs > 0L ||
+      t.initStartMs > 0L ||
+      (t.segmentStartMs > 0L && t.segmentStartMs <= end.timeMs) ||
+      chunks.beforeFirstFrame > 0
+    val manifestMs: Long? = when {
+      preroll && !adLoadsObserved -> null
+      t.manifestStartMs > 0 && t.manifestEndMs > 0 -> t.manifestEndMs - t.manifestStartMs
+      else -> 0L
+    }
+    val firstChunkMs: Long? = when {
+      preroll && !adLoadsObserved -> null
+      t.segmentStartMs == 0L -> 0L
+      t.segmentEndMs > 0L && t.segmentEndMs <= end.timeMs -> t.segmentEndMs - t.segmentStartMs
+      else -> (end.timeMs - t.segmentStartMs).coerceAtLeast(0L)
+    }
+    val initChunksMs: Long? = when {
+      preroll && !adLoadsObserved -> null
+      t.initStartMs > 0 && t.initEndMs > 0 -> t.initEndMs - t.initStartMs
+      else -> 0L
+    }
+    val beforeFirstFrame: Int? = if (preroll && !adLoadsObserved) null else chunks.beforeFirstFrame
+    val prerollChunks: Int? = if (preroll && !adLoadsObserved && chunks.preroll == 0) null else chunks.preroll
+    val contentChunks: Int? = if (preroll && !adLoadsObserved && contentStartMs == 0L) null else chunks.content
+    val prerollEnded = preroll && prerollEndMs > 0L
+    startupChunks.clear()
+    adLoadTasks.clear()
     emit(VstTotalV3(
       tMs = sessionTime(now),
       wallMs = System.currentTimeMillis(),
@@ -1715,9 +1912,17 @@ internal class PlaybackProfilerEngine {
       drmMs = drmMs,
       firstChunkMs = firstChunkMs,
       initChunksMs = initChunksMs,
-      chunksDownloadedBeforeFirstFrame = chunkCount,
-      chunksToPlay = eventCounter,
-    ))
+      chunksDownloadedBeforeFirstFrame = beforeFirstFrame,
+      chunksToPlay = chunks.toPlay,
+      vstFirstFrameSource = end.source,
+      prerollDurationMs = if (prerollEnded) prerollEndMs - prerollStartMs else 0L,
+      adToContentDelayMs = if (prerollEnded && contentStartMs > 0L) {
+        (contentStartMs - prerollEndMs).coerceAtLeast(0L)
+      } else 0L,
+      prerollChunks = prerollChunks,
+      contentChunks = contentChunks,
+      adLoadsObserved = if (preroll) adLoadsObserved else null,
+    ), now)
   }
 
   private fun buildSessionHeader(durationMs: Long): SessionHeader {
@@ -1737,9 +1942,9 @@ internal class PlaybackProfilerEngine {
         cappedEventsCounted = 0,
         redacted = isRedacted,
         device = DeviceInfo(
-          manufacturer = Build.MANUFACTURER,
-          model = Build.MODEL,
-          android = Build.VERSION.RELEASE,
+          manufacturer = Build.MANUFACTURER.orEmpty(),
+          model = Build.MODEL.orEmpty(),
+          android = Build.VERSION.RELEASE.orEmpty(),
           apiLevel = Build.VERSION.SDK_INT,
         ),
         media3Version = "1.11.0",
