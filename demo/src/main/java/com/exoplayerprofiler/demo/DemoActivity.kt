@@ -12,7 +12,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.exoplayerprofiler.ExoPlayerProfiler
-import com.exoplayerprofiler.ProfilerConfig
 
 /**
  * Plays one DASH stream with the profiler attached. The "Ad break" button marks a
@@ -25,8 +24,6 @@ class DemoActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ExoPlayerProfiler.install(this, ProfilerConfig(enabled = true, captureRawLocal = true, uploadUrl = "http://localhost:9091/api/v3/sessions"))
-
         val playerView = PlayerView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -51,7 +48,6 @@ class DemoActivity : Activity() {
         val exo = ExoPlayer.Builder(this).build()
         player = exo
         playerView.player = exo
-        ExoPlayerProfiler.attach(exo)
         exo.setMediaItem(MediaItem.fromUri(STREAM_URL))
         exo.prepare()
         exo.playWhenReady = true

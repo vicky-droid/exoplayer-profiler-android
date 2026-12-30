@@ -104,6 +104,7 @@ internal class ChunkFormatResolver {
    *   has no sample mime type but names its codecs, and they say whether the chunk carries
    *   video, audio or both.
    */
+  @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
   fun trackTypeOf(dataType: Int, loadTrackType: Int, mimeType: String?, codecs: String? = null): Int = when {
     dataType == C.DATA_TYPE_MANIFEST -> C.TRACK_TYPE_UNKNOWN
     hasTrackType(loadTrackType) -> loadTrackType
@@ -153,6 +154,7 @@ internal class ChunkFormatResolver {
      * The codec is the sample mime type (`video/avc`, `audio/mp4a-latm`) because it names
      * the codec unambiguously; the container mime type is not used for this.
      */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun factsOf(format: Format?): MediaFacts {
       if (format == null) return MediaFacts()
       val width = format.width.takeIf { it != Format.NO_VALUE && it > 0 }

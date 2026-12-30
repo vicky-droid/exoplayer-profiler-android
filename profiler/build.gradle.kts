@@ -4,7 +4,8 @@ plugins {
     `maven-publish`
 }
 
-val publicationVersion = providers.environmentVariable("VERSION").orElse("0.1.0").get()
+// Same property as :gradle-plugin (lock-step). JitPack passes the tag as VERSION.
+val publicationVersion = providers.environmentVariable("VERSION").orElse(providers.gradleProperty("profilerVersion")).get()
 
 android {
     namespace = "com.exoplayerprofiler"
@@ -46,7 +47,11 @@ kotlin {
 dependencies {
     // ExoPlayer is the only runtime dependency of the profiler.
     api(libs.androidx.media3.exoplayer)
+    // The IMA SDK is not a dependency of the profiler: the ad hooks use it only when the host app
+    // already ships it, and every use is guarded against its absence (see internal/ads).
+    compileOnly(libs.google.ima) { isTransitive = false }
     testImplementation(libs.junit)
+    testImplementation(libs.google.ima) { isTransitive = false }
     // android.jar stubs org.json; unit tests need a real implementation.
     testImplementation(libs.org.json)
     // Instrumented engine tests run on a device or emulator.
