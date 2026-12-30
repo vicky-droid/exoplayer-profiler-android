@@ -46,6 +46,8 @@ at its own version.
 
 ```kotlin
 // app/build.gradle.kts
+import com.exoplayerprofiler.gradle.Redaction
+
 plugins {
     id("com.android.application")
     id("com.exoplayerprofiler") version "<tag>"
@@ -55,15 +57,13 @@ exoPlayerProfiler {                       // every line optional
     excludeCallers.add("com.acme.player.Thumbnails")   // class, package.* or Class#method: players the profiler skips
     redaction.set(Redaction.RAW)          // default REDACTED; RAW is honoured in debuggable builds only
     enabledBuildTypes.add("staging")      // opt a non-debuggable build type in; release stays untouched
+    captureLevel.set("FULL")              // FULL (default), STARTUP_ONLY or ERROR
     uploadUrl.set("http://localhost:9091/api/v3/sessions")  // this is the default; "" uploads nothing
     liveUrl.set("ws://localhost:9090/ingest")               // off by default; streams while playing
 }
 ```
 
-**Upload and live streaming.** Each completed session is POSTed to `uploadUrl`. Live events are sent only when
-`liveUrl` is set. To reach a server on your computer through the `localhost` URLs, run
-`adb reverse tcp:9090 tcp:9090` and `adb reverse tcp:9091 tcp:9091`. The upload is plain HTTP, so the app's
-network security configuration must allow cleartext traffic to `localhost`.
+All settings are listed under [Configuration](#configuration).
 
 One-time `settings.gradle.kts` snippet when the plugin comes from JitPack (it has no plugin-portal marker):
 
@@ -138,12 +138,49 @@ Old sessions are removed by `ProfilerConfig.retentionSessions` and `retentionByt
 
 ## Configuration
 
-See `ProfilerConfig`. The defaults are safe for production. Raw chunk URIs and logcat mirroring
-are only enabled with `captureRawLocal = true` in a debuggable build.
+There are two ways to configure the profiler:
 
-`liveUrl` (plugin: `liveUrl = "ws://localhost:9090/ingest"`) streams each session to the local
-bridge while it is recorded. It is `ws://` only, uses no extra dependency, and drops events
-(counted, never thrown) when the bridge is unreachable. The file and upload output are unaffected.
+- **Gradle plugin:** the `exoPlayerProfiler { }` block, no app code.
+- **Code:** a `ProfilerConfig` passed to `ExoPlayerProfiler.install`, with or without the plugin.
+
+```kotlin
+ExoPlayerProfiler.install(
+    context,
+    ProfilerConfig(
+        enabled = BuildConfig.DEBUG,
+        uploadUrl = "http://localhost:9091/api/v3/sessions",
+        liveUrl = "ws://localhost:9090/ingest",
+    ),
+)
+```
+
+**If the app calls `install`, it replaces the plugin's whole runtime configuration** (`redaction`,
+`captureLevel`, `uploadUrl`, `liveUrl`). Anything left out of `ProfilerConfig` takes the `ProfilerConfig`
+default, not the plugin's value. `excludeCallers`, `enabledBuildTypes` and `libraryNotation` apply at
+build time, so they still work.
+
+| Setting | Gradle plugin | `ProfilerConfig` | Default |
+|---|---|---|---|
+| Recording on or off | — | `enabled` | on |
+| What is recorded | `captureLevel` | `captureLevel` | `FULL` |
+| Upload of completed sessions | `uploadUrl` | `uploadUrl` | plugin: `http://localhost:9091/api/v3/sessions`; code: none |
+| Upload request headers | — | `uploadHeaders` | none |
+| Live streaming while playing | `liveUrl` | `liveUrl` | off |
+| Unredacted URLs and logcat mirroring (debuggable builds only) | `redaction = Redaction.RAW` | `captureRawLocal = true` | redacted |
+| Events kept per session file | — | `maxEventsPerSession` | 10,000 |
+| Session files kept | — | `retentionSessions`, `retentionBytes` | 20 files, 50 MB |
+| Logcat payload length | — | `maxEventPayloadChars` | 4096 |
+| Players to skip | `excludeCallers` | — | none |
+| Non-debuggable build types to instrument | `enabledBuildTypes` | — | none |
+| Library artifact added to the app | `libraryNotation` | — | `com.exoplayerprofiler:profiler` at the plugin's version |
+
+`uploadUrl` takes `http://` or `https://`. `liveUrl` takes `ws://` only; it drops events (counted, never
+thrown) when the server is unreachable, and does not affect the file or upload. With unredacted URLs on,
+uploaded and streamed data stays redacted unless the upload URL, and the live URL if set, point to `localhost`.
+
+To reach a server on your computer through the `localhost` URLs, run `adb reverse tcp:9090 tcp:9090` and
+`adb reverse tcp:9091 tcp:9091`. An `http://` upload also needs the app's network security configuration to
+allow cleartext traffic to `localhost`.
 
 ## Running the tests
 
