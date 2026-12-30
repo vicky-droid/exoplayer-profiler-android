@@ -164,9 +164,9 @@ class WeaverTest {
 
     @Test
     fun `rule 2 ignores a non IMA owner and an AdsLoader event listener`() {
-        val fl = imaRegistration("com/quickplay/vstb7/player/ima/internal/csai/QPPrefetchAdsManager", "addAdEventListener", Hooks.AD_EVENT_LISTENER)
-        assertSame(fl, Weaver.transform(fl, none))
-        assertTrue("$facade.wrapAdEventListener" !in calls(Weaver.transform(fl, none)))
+        val custom = imaRegistration("com/example/player/ads/PrefetchAdsManager", "addAdEventListener", Hooks.AD_EVENT_LISTENER)
+        assertSame(custom, Weaver.transform(custom, none))
+        assertTrue("$facade.wrapAdEventListener" !in calls(Weaver.transform(custom, none)))
         val loaderEvent = imaRegistration("com/google/ads/interactivemedia/v3/api/AdsLoader", "addAdEventListener", Hooks.AD_EVENT_LISTENER)
         assertSame(loaderEvent, Weaver.transform(loaderEvent, none))
     }
@@ -198,8 +198,8 @@ class WeaverTest {
     }
 
     @Test
-    fun `rule 3 ignores a builder owned by an app or SDK type`() {
-        val owner = "com/quickplay/vstb7/player/afc/adsloader/AFCImaAdsLoader\$Builder"
+    fun `rule 3 ignores a builder owned by an app or library type`() {
+        val owner = "com/example/player/ads/CustomImaAdsLoader\$Builder"
         val type = Hooks.AD_EVENT_LISTENER
         val bytes = fixture {
             visitInsn(Opcodes.ACONST_NULL)

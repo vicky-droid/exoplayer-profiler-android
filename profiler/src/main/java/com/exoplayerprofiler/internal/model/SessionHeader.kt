@@ -27,11 +27,11 @@ internal data class SessionHeader(
     val outOfSessionEvents: Int = 0,
     /** Events counted in the aggregates but not written to the file because of the per-session cap. */
     val cappedEventsCounted: Int = 0,
-    /** Failures the SDK recorded without surfacing them to the app (plan 1.12). */
+    /** Failures the profiler recorded without surfacing them to the app (plan 1.12). */
     val health: HealthSnapshot = HealthSnapshot(),
 )
 
-/** Failures the SDK absorbed so that playback was never affected. */
+/** Failures the profiler absorbed so that playback was never affected. */
 internal data class HealthSnapshot(
     val swallowed: Int = 0,
     val sinkErrors: Int = 0,

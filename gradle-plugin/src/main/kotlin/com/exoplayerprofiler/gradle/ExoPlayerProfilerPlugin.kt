@@ -38,7 +38,7 @@ public class ExoPlayerProfilerPlugin : Plugin<Project> {
             components.onVariants { variant ->
                 if (!VariantGate.enabled(variant.debuggable, variant.buildType, ext.enabledBuildTypes.get())) {
                     // Untouched variant: no transform, no dependency, no asset. Code that was compiled against the
-                    // profiler (an SDK with a compileOnly reference) must still shrink without it: R8 stops on
+                    // profiler (a library with a compileOnly reference) must still shrink without it: R8 stops on
                     // missing classes unless told they are expected.
                     val rules = project.tasks.register(
                         variant.computeTaskName("write", "ExoPlayerProfilerKeepRules"),

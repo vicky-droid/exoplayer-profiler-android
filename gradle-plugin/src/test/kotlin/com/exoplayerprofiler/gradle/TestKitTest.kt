@@ -120,7 +120,7 @@ class TestKitTest {
             }
             dependencies {
                 implementation "androidx.media3:media3-exoplayer:1.11.0"
-                // Like an SDK compiled against the profiler: release must still shrink without the library.
+                // Like a library compiled against the profiler: release must still shrink without the library.
                 compileOnly "com.exoplayerprofiler:profiler:$version"
                 compileOnly("com.google.ads.interactivemedia.v3:interactivemedia:3.40.0") { transitive = false }
             }
@@ -158,11 +158,11 @@ class TestKitTest {
             }
             """.trimIndent(),
         )
-        File(app, "rules.pro").writeText("-keep class tiny.app.SdkLike { *; }\n-keep class tiny.app.Main { *; }\n")
-        File(srcDir, "SdkLike.java").writeText(
+        File(app, "rules.pro").writeText("-keep class tiny.app.LibraryLike { *; }\n-keep class tiny.app.Main { *; }\n")
+        File(srcDir, "LibraryLike.java").writeText(
             """
             package tiny.app;
-            public class SdkLike {
+            public class LibraryLike {
                 public void use() { com.exoplayerprofiler.ExoPlayerProfiler.observeAds(null); }
             }
             """.trimIndent(),
@@ -203,7 +203,7 @@ class TestKitTest {
         val debug = dexText(debugApk)
         assertTrue("debug has the player hook", debug.contains("onPlayerBuilt"))
         assertTrue("debug has the context hook", debug.contains("onBuilderContext"))
-        // observeAds survives in the dex through SdkLike's own call; the woven ads hook is the wrap.
+        // observeAds survives in the dex through LibraryLike's own call; the woven ads hook is the wrap.
         assertTrue("debug has the ads hook", debug.contains("wrapAdEventListener"))
         assertTrue("debug has the library", debug.contains("Lcom/exoplayerprofiler/ExoPlayerProfiler;"))
         ZipFile(debugApk).use { assertTrue("debug has the config asset", it.getEntry("assets/exoplayer_profiler.properties") != null) }
@@ -220,7 +220,7 @@ class TestKitTest {
         assertTrue(thumbs.contains("onBuilderContext"))
 
         val release = dexText(releaseApk)
-        // SdkLike keeps its own reference to the library (like an SDK compiled against it), so only the
+        // LibraryLike keeps its own reference to the library (like a library compiled against it), so only the
         // woven calls are searched for: none of them may appear in release.
         for (hook in listOf("onPlayerBuilt", "onBuilderContext", "wrapAdEventListener", "wrapAdErrorListener")) {
             assertFalse("release has no $hook", release.contains(hook))

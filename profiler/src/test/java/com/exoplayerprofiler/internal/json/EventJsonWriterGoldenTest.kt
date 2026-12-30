@@ -13,7 +13,7 @@ class EventJsonWriterGoldenTest {
     val header = SessionHeader(
       schemaVersion = 3,
       sessionId = "cbc71f7d-f0bb-4d6d-8d13-d243fd1e5639",
-      packageName = "com.firstlight.vstb7.mobile",
+      packageName = "com.example.player",
       startedAtEpochMs = 1789068029503L,
       exportedAtEpochMs = 1789068212191L,
       durationMs = 116747L,
@@ -41,7 +41,7 @@ class EventJsonWriterGoldenTest {
     assertEquals(3, parsed.getInt("schemaVersion"))
     assertEquals("cbc71f7d-f0bb-4d6d-8d13-d243fd1e5639", parsed.getString("id"))
     assertEquals("cbc71f7d-f0bb-4d6d-8d13-d243fd1e5639", parsed.getString("sessionId"))
-    assertEquals("com.firstlight.vstb7.mobile", parsed.getString("packageName"))
+    assertEquals("com.example.player", parsed.getString("packageName"))
     assertTrue(parsed.getBoolean("redacted"))
     assertEquals("samsung", parsed.getJSONObject("device").getString("manufacturer"))
     assertEquals("SM-E625F", parsed.getJSONObject("device").getString("model"))

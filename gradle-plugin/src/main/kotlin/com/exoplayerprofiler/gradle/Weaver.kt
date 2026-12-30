@@ -13,7 +13,7 @@ import org.objectweb.asm.tree.MethodNode
 import org.objectweb.asm.tree.TypeInsnNode
 import org.objectweb.asm.tree.VarInsnNode
 
-/** Names the woven calls and the Media3 and IMA call sites they are matched against. Never FL types. */
+/** Names the woven calls and the Media3 and IMA call sites they are matched against. Never app types. */
 internal object Hooks {
     const val FACADE = "com/exoplayerprofiler/ExoPlayerProfiler"
     private const val OWN_PACKAGE = "com/exoplayerprofiler/"
@@ -73,7 +73,7 @@ internal class CallerMatcher(patterns: Collection<String>) {
 
 /**
  * Inserts the profiler calls. Rules match by owner, name and descriptor of Media3 and IMA APIs, so a
- * rename inside an SDK that calls those APIs does not matter.
+ * rename inside a library that calls those APIs does not matter.
  *
  * 1. After `ExoPlayer.Builder.build()`: `ExoPlayerProfiler.onPlayerBuilt(player)` (unless the caller is excluded).
  *    Before any `ExoPlayer.Builder` constructor whose first parameter is a Context: `onBuilderContext(context)`.

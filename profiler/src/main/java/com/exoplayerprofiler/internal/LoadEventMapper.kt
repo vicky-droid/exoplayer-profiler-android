@@ -160,7 +160,7 @@ internal object LoadEventMapper {
     }
 
     /**
-     * Reads the ad tag from an AdsMediaSource adsId. The player-composed path (FL IMA) stores
+     * Reads the ad tag from an AdsMediaSource adsId. The player-composed path stores
      * Pair(contentUrl, adTagUri) there instead of MediaItem.AdsConfiguration. The content URL is
      * never used. Returns null when the value is not that pair or the tag is blank.
      */

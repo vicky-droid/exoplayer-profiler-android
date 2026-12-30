@@ -21,7 +21,8 @@ plugin does not work with it.
   never by app code: `ExoPlayerProfiler.onBuilderContext`, `onPlayerBuilt`, `observeAds`,
   `wrapAdEventListener`, `wrapAdErrorListener`. All are static, fail-safe, and do nothing while the
   profiler is disabled.
-- Automatic install, with no app code, in debuggable builds and build types named in `enabledBuildTypes`. Defaults: redacted, nothing uploaded;
+- Automatic install, with no app code, in debuggable builds and build types named in `enabledBuildTypes`. Defaults: redacted; the plugin uploads to
+  `http://localhost:9091/api/v3/sessions` unless `uploadUrl` is empty;
   the plugin can write `assets/exoplayer_profiler.properties` (`redaction`, `uploadUrl`, `captureLevel`).
   A release build installs nothing unless opted in. An explicit `install` call always wins.
 - IMA ad events (client-side and server-side ads) are recorded as `ad_break_start`, `ad_start`,

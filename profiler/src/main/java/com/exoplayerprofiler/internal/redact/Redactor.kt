@@ -4,7 +4,7 @@ import java.security.MessageDigest
 import java.util.regex.Pattern
 
 /**
- * Redactor for playback profiler data. Implements rules R1-R12 from the SDK plan.
+ * Redactor for playback profiler data. Implements rules R1-R12 from the design plan.
  *
  * All functions are pure and have no Android dependencies, so they are fully
  * unit-testable on the JVM.

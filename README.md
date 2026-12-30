@@ -2,8 +2,9 @@
 
 Records one JSON file per playback session from an ExoPlayer instance. The files show startup
 time (VST), network chunks, ABR switches, rebuffers, dropped frames, seeks, decoder init, and
-ad-break tags, with aggregates. Everything stays on the device. Its only runtime dependency is
-Media3 ExoPlayer.
+ad-break tags, with aggregates. Sessions are written on the device and go elsewhere only through an
+upload or live URL (the Gradle plugin sets a `localhost` upload URL by default). Its only runtime
+dependency is Media3 ExoPlayer.
 
 ## Modules
 
@@ -54,8 +55,15 @@ exoPlayerProfiler {                       // every line optional
     excludeCallers.add("com.acme.player.Thumbnails")   // class, package.* or Class#method: players the profiler skips
     redaction.set(Redaction.RAW)          // default REDACTED; RAW is honoured in debuggable builds only
     enabledBuildTypes.add("staging")      // opt a non-debuggable build type in; release stays untouched
+    uploadUrl.set("http://localhost:9091/api/v3/sessions")  // this is the default; "" uploads nothing
+    liveUrl.set("ws://localhost:9090/ingest")               // off by default; streams while playing
 }
 ```
+
+**Upload and live streaming.** Each completed session is POSTed to `uploadUrl`. Live events are sent only when
+`liveUrl` is set. To reach a server on your computer through the `localhost` URLs, run
+`adb reverse tcp:9090 tcp:9090` and `adb reverse tcp:9091 tcp:9091`. The upload is plain HTTP, so the app's
+network security configuration must allow cleartext traffic to `localhost`.
 
 One-time `settings.gradle.kts` snippet when the plugin comes from JitPack (it has no plugin-portal marker):
 
@@ -90,7 +98,7 @@ wants to play (playing, or prepared with `playWhenReady`) and the profiled one d
 recorded from then on, in a new session. A thumbnail player built first leaves a short session of its own.
 
 Ad listeners: every listener passed to a woven IMA registration is wrapped, including ones that third-party
-libraries in the app add (for example an analytics or player SDK around IMA). Their events are recorded too.
+libraries in the app add (for example an analytics or player library around IMA). Their events are recorded too.
 The wrapper calls the original listener first, and each event instance is recorded once.
 
 ## Usage
@@ -136,11 +144,6 @@ are only enabled with `captureRawLocal = true` in a debuggable build.
 `liveUrl` (plugin: `liveUrl = "ws://localhost:9090/ingest"`) streams each session to the local
 bridge while it is recorded. It is `ws://` only, uses no extra dependency, and drops events
 (counted, never thrown) when the bridge is unreachable. The file and upload output are unaffected.
-
-## Not included (compared with the Quickplay SDK profiler)
-
-- SDK-only report calls: startup observations, common reporting data. (Play click, auth timing and
-  playback request are available as `markPlayClick`, `markAuthStart`/`markAuthEnd`, `markPlaybackRequest`.)
 
 ## Running the tests
 
